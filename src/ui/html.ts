@@ -260,6 +260,42 @@ export function renderHtml(targetId: string): string {
     aside button { flex: 1; padding: 0 6px; gap: 4px; }
     .power { gap: 4px; }
     .power button { font-size: 11px; }
+    .cap-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; margin-top: 10px; }
+    .cap-item {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 7px;
+      border-radius: 7px;
+      background: var(--surface);
+      box-shadow: inset 0 0 0 1px var(--line);
+      font-size: 11px;
+      color: var(--text);
+      cursor: pointer;
+      user-select: none;
+    }
+    .cap-item:hover { background: var(--hover); }
+    .cap-item input[type="checkbox"] {
+      flex: none;
+      width: 13px;
+      height: 13px;
+      margin: 0;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+    .grant-controls { margin-top: 8px; gap: 6px; }
+    .grant-ttl {
+      width: 68px;
+      flex: none;
+      height: 30px;
+      padding: 0 8px;
+      border-radius: 8px;
+      background: var(--input);
+      box-shadow: inset 0 0 0 1px var(--line);
+      color: var(--text);
+      font-size: 12px;
+      text-align: center;
+    }
     .audit-row { display: grid; grid-template-columns: 1fr auto auto; gap: 8px; align-items: center; padding: 4px 0; }
     .audit-row span { color: var(--muted); font-size: 11px; }
     #auditBox:empty::before { content: "No recent activity"; }
@@ -318,7 +354,7 @@ export function renderHtml(targetId: string): string {
       <button title="Unlock Keychain" aria-label="Unlock Keychain" onclick="api('/api/unlock-keychain')">${icon("key")}<span>Keychain</span></button>
     </div>
     <div class="row access">
-      <button class="primary" title="Grant a 15-minute lease" onclick="api('/api/grant', { minutes: 15 })">${icon("shield")}Grant 15m</button>
+      <button class="primary" title="Grant a 15-minute protected-prompt lease" onclick="api('/api/grant', { capabilities: ['protected-prompt'], minutes: 15 })">${icon("shield")}Grant Prompts 15m</button>
       <div id="leaseBadge" class="badge" hidden>
         <span id="countdown" title="Next lease expiry"></span>
         <button class="icon quiet" title="Revoke all leases" aria-label="Revoke all leases" onclick="api('/api/revoke')">${icon("revoke")}</button>
@@ -377,6 +413,21 @@ export function renderHtml(targetId: string): string {
           <dt>Kill Switch</dt><dd id="killState">Checking</dd>
           <dt>All leases</dt><dd id="leases">Checking</dd>
         </dl>
+        <div class="cap-grid" id="capGrid" role="group" aria-label="Scoped capabilities to grant">
+          <label class="cap-item"><input type="checkbox" name="cap" value="protected-prompt" checked />protected-prompt</label>
+          <label class="cap-item"><input type="checkbox" name="cap" value="input" />input</label>
+          <label class="cap-item"><input type="checkbox" name="cap" value="unlock-session" />unlock-session</label>
+          <label class="cap-item"><input type="checkbox" name="cap" value="keychain" />keychain</label>
+          <label class="cap-item"><input type="checkbox" name="cap" value="service-recovery" />service-recovery</label>
+          <label class="cap-item"><input type="checkbox" name="cap" value="virtual-display" />virtual-display</label>
+          <label class="cap-item"><input type="checkbox" name="cap" value="clipboard" />clipboard</label>
+          <label class="cap-item"><input type="checkbox" name="cap" value="filevault" />filevault</label>
+          <label class="cap-item"><input type="checkbox" name="cap" value="power-cycle" />power-cycle</label>
+        </div>
+        <div class="row grant-controls">
+          <input id="grantMinutes" class="grant-ttl mono" type="number" min="1" max="60" value="15" aria-label="Lease duration in minutes (max 60)" title="Lease duration in minutes (max 60)" />
+          <button onclick="grantSelected()">${icon("shield")}Grant Selected</button>
+        </div>
       </section>
       <section>
         <h2><label for="clipBox">Isolated Clipboard</label></h2>
@@ -661,6 +712,16 @@ export function renderHtml(targetId: string): string {
     }
     async function sendKey(shortcut) { await api('/api/key', { shortcut }); }
     async function toggleKill() { await api(killed ? '/api/unkill' : '/api/kill'); }
+    async function grantSelected() {
+      const checked = [...document.querySelectorAll('#capGrid input[name="cap"]:checked')].map(el => el.value);
+      if (!checked.length) {
+        setToast('Select at least one capability to grant.', true);
+        return;
+      }
+      const mins = Math.max(1, Math.min(60, Number(byId('grantMinutes').value || 15)));
+      byId('grantMinutes').value = String(mins);
+      await api('/api/grant', { capabilities: checked, minutes: mins });
+    }
 
     connectStream();
     refreshStatus();

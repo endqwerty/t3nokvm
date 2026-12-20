@@ -4,6 +4,9 @@ import {
   getAuditLogPath,
   getKillSwitchPath,
   getLeasesPath,
+  getOwnerKeyPath,
+  getOwnerPublicKeyPath,
+  getSystemKillSwitchPath,
   loadConfig,
   resolveTarget,
 } from "../config/store.js";
@@ -20,22 +23,25 @@ import { keyNameToKeysym } from "../rfb/keysyms.js";
 import { TargetSessionManager, type StreamFramePayload } from "../runtime/target-session.js";
 import { AuditLogger } from "../security/audit.js";
 import { OwnerSessionAuth } from "../security/owner-session.js";
-import { PolicyEngine, type Capability } from "../security/policy.js";
+import {
+  ALL_CAPABILITIES,
+  MAX_LEASE_MINUTES,
+  PolicyEngine,
+  parseScopedCapabilities,
+  type Capability,
+} from "../security/policy.js";
 import { TargetExecutor } from "../transport/target.js";
 import { renderHtml } from "./html.js";
 
-const ALL_CAPS: Capability[] = [
-  "observe",
-  "input",
-  "protected-prompt",
-  "unlock-session",
-  "keychain",
-  "filevault",
-  "service-recovery",
-  "virtual-display",
-  "clipboard",
-  "power-cycle",
-];
+export function isLoopbackHost(host: string): boolean {
+  const normalized = host.trim().toLowerCase();
+  return (
+    normalized === "127.0.0.1" ||
+    normalized === "::1" ||
+    normalized === "[::1]" ||
+    normalized === "localhost"
+  );
+}
 
 async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
@@ -110,6 +116,7 @@ export interface StartUiOptions {
   host?: string;
   port?: number;
   ownerToken?: string;
+  unsafeAllowNonLoopback?: boolean;
 }
 
 export async function startWebUiServer(options: StartUiOptions = {}): Promise<{
@@ -119,6 +126,13 @@ export async function startWebUiServer(options: StartUiOptions = {}): Promise<{
   close: () => Promise<void>;
 }> {
   const host = options.host ?? "127.0.0.1";
+  if (!isLoopbackHost(host) && !options.unsafeAllowNonLoopback) {
+    throw new Error(
+      `Refusing to bind plain HTTP Web Console to non-loopback host "${host}". ` +
+        `Bind to 127.0.0.1 / ::1 / localhost and tunnel via SSH (-L 4777:127.0.0.1:4777) or Tailscale Serve HTTPS, ` +
+        `or pass --unsafe-allow-non-loopback explicitly to override.`,
+    );
+  }
   const port = options.port ?? 4777;
   const auth = new OwnerSessionAuth(options.ownerToken);
   const sessionManager = new TargetSessionManager();
@@ -132,6 +146,11 @@ export async function startWebUiServer(options: StartUiOptions = {}): Promise<{
       config.policyMode,
       getKillSwitchPath(config),
       getLeasesPath(config),
+      {
+        systemKillSwitchFile: getSystemKillSwitchPath(config),
+        ownerKeyFile: getOwnerKeyPath(config),
+        ownerPublicKeyFile: getOwnerPublicKeyPath(config),
+      },
     );
     const audit = new AuditLogger(getAuditLogPath(config));
     return { config, target, exec, policy, audit };
@@ -261,15 +280,43 @@ export async function startWebUiServer(options: StartUiOptions = {}): Promise<{
       // Owner-authenticated kill/unkill/grant/revoke routes
       if (req.method === "POST" && url.pathname === "/api/grant") {
         const body = await readJsonBody(req);
-        const minutes = Math.max(1, Math.min(240, Number(body["minutes"] ?? 15)));
+        const rawMinutes = body["minutes"] === undefined ? 15 : Number(body["minutes"]);
+        if (!Number.isFinite(rawMinutes) || rawMinutes <= 0) {
+          sendJson(res, 400, { error: "minutes must be a positive number (max 60)." });
+          return;
+        }
+        const minutes = Math.max(1, Math.min(MAX_LEASE_MINUTES, rawMinutes));
+
+        let capabilities: Capability[];
+        if (body["capabilities"] === undefined) {
+          capabilities = ["protected-prompt"];
+        } else {
+          try {
+            capabilities = parseScopedCapabilities(body["capabilities"]);
+          } catch (err) {
+            sendJson(res, 400, {
+              error: err instanceof Error ? err.message : String(err),
+              validCapabilities: ALL_CAPABILITIES,
+            });
+            return;
+          }
+        }
+
         const lease = policy.grantLease({
-          capabilities: ALL_CAPS,
+          capabilities,
           target: target.id,
           durationSeconds: Math.round(minutes * 60),
           grantedBy: "owner-ui",
-          reason: "Granted from authenticated t3nokvm web console",
+          reason:
+            typeof body["reason"] === "string" && body["reason"].trim()
+              ? body["reason"].trim()
+              : "Granted from authenticated t3nokvm web console",
         });
-        sendJson(res, 200, { ok: true, message: `Granted ${minutes}m lease (${lease.id})`, lease });
+        sendJson(res, 200, {
+          ok: true,
+          message: `Granted ${minutes}m lease for [${capabilities.join(", ")}] (${lease.id})`,
+          lease,
+        });
         return;
       }
 
