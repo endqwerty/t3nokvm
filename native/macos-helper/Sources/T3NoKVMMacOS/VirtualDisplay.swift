@@ -6,7 +6,7 @@ import Foundation
 /// Keeps the virtual monitor alive until SIGTERM/SIGINT so headless Macs stay attached
 /// without an HDMI dummy plug and do not collapse displays on Screen Sharing disconnect.
 enum VirtualDisplayHost {
-    static func run(width: Int, height: Int, hiDpi: Bool) throws -> Never {
+    static func createRetainedDisplay(width: Int, height: Int, hiDpi: Bool) throws -> NSObject {
         guard
             let descriptorClass = NSClassFromString("CGVirtualDisplayDescriptor") as? NSObject.Type,
             let settingsClass = NSClassFromString("CGVirtualDisplaySettings") as? NSObject.Type,
@@ -48,7 +48,6 @@ enum VirtualDisplayHost {
             )
         }
 
-        // Build mode via initWithWidth:height:refreshRate:
         let modeObj: NSObject = {
             let m = modeClass.init()
             m.setValue(UInt32(width), forKey: "width")
@@ -66,11 +65,15 @@ enum VirtualDisplayHost {
             _ = display.perform(applySel, with: settings)
         }
 
+        return display
+    }
+
+    static func run(width: Int, height: Int, hiDpi: Bool) throws -> Never {
+        let display = try createRetainedDisplay(width: width, height: height, hiDpi: hiDpi)
         let displayID = display.value(forKey: "displayID") as? UInt32 ?? 0
         print("{\"status\":\"running\",\"displayID\":\(displayID),\"width\":\(width),\"height\":\(height),\"hiDpi\":\(hiDpi)}")
         fflush(stdout)
 
-        // Retain `display` strongly for the process lifetime
         withExtendedLifetime(display) {
             RunLoop.main.run()
         }
