@@ -116,6 +116,7 @@ export class TargetSession extends EventEmitter {
       username,
       password,
       ignoreClipboard: true,
+      allowInsecureAuth: this.target.rfbAllowInsecureAuth ?? false,
     });
     this.client = client;
 

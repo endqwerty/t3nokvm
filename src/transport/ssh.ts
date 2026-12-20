@@ -9,9 +9,12 @@ export interface ExecResult {
 }
 
 export function buildSshBaseArgs(target: TargetConfig): string[] {
+  const strictMode = target.sshHostKeyStrict === false ? "accept-new" : "yes";
   const args = [
     "-o",
     "BatchMode=yes",
+    "-o",
+    `StrictHostKeyChecking=${strictMode}`,
     "-o",
     "ConnectTimeout=8",
     "-o",

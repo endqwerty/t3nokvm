@@ -131,6 +131,12 @@ export async function unlockPrebootFileVaultOverSsh(
     };
   }
 
+  if (target.sshHostKeyStrict === false) {
+    throw new Error(
+      `Refusing pre-boot FileVault unlock for "${target.id}": sshHostKeyStrict must be true (StrictHostKeyChecking=yes) before piping a FileVault password over SSH.`,
+    );
+  }
+
   // First probe with non-interactive SSH to see whether full macOS is already up
   const probeArgs = [...buildSshBaseArgs(target), "uname -s"];
   const probe = await runCommand("ssh", probeArgs, { timeoutMs: 8000 });
@@ -166,13 +172,13 @@ export async function unlockPrebootFileVaultOverSsh(
     throw new Error(`sshUser is required to unlock FileVault on ${target.id}`);
   }
 
-  // Use python3 pty on POSIX hosts (or expect) so password is passed via env/pipe, never argv
+  // Use python3 pty on POSIX hosts so password is passed via stdin pipe, never argv.
+  // StrictHostKeyChecking=yes is unconditionally enforced before piping any FileVault secret.
   const pyScript = [
     "import os, pty, select, subprocess, sys, time",
     "pw = sys.stdin.read()",
     "master, slave = pty.openpty()",
-    "strict_opt = 'StrictHostKeyChecking=yes' if sys.argv[3] == 'strict' else 'StrictHostKeyChecking=accept-new'",
-    "cmd = ['ssh', '-tt', '-o', strict_opt, '-o', 'ConnectTimeout=10', '-p', sys.argv[1], sys.argv[2]]",
+    "cmd = ['ssh', '-tt', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=10', '-p', sys.argv[1], sys.argv[2]]",
     "proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, close_fds=True)",
     "os.close(slave)",
     "buf = b''",
@@ -204,7 +210,7 @@ export async function unlockPrebootFileVaultOverSsh(
   const pythonBin = process.platform === "win32" ? "python" : "python3";
   const unlock = await runCommand(
     pythonBin,
-    ["-c", pyScript, String(target.sshPort), dest, target.sshHostKeyStrict ? "strict" : "accept-new"],
+    ["-c", pyScript, String(target.sshPort), dest],
     { stdin: password, timeoutMs: 30000 },
   );
 
