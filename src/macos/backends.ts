@@ -1,14 +1,66 @@
 import type { BackendType } from "../config/schema.js";
 import { resolveSecret } from "../security/secrets.js";
 import { shellQuote, type TargetExecutor } from "../transport/target.js";
+import { inspectMacHealth } from "./health.js";
+import { inspectActivePrompts } from "./prompts.js";
+
+export type CoordinateSpace = "logical" | "framebuffer";
 
 export interface CaptureResult {
   backendUsed: "rfb" | "screencapturekit";
   width: number;
   height: number;
+  logicalWidth?: number;
+  logicalHeight?: number;
+  scaleFactor?: number;
   pngBase64: string;
   byteLength: number;
   desktopName?: string;
+}
+
+const logicalSizeCache = new Map<string, { width: number; height: number; expiresAt: number }>();
+
+export async function getLogicalDisplaySize(
+  exec: TargetExecutor,
+): Promise<{ width: number; height: number } | null> {
+  const cached = logicalSizeCache.get(exec.target.id);
+  if (cached && cached.expiresAt > Date.now()) {
+    return { width: cached.width, height: cached.height };
+  }
+  const res = await exec.execShell(
+    `swift -e 'import CoreGraphics; print(CGDisplayPixelsWide(CGMainDisplayID()), CGDisplayPixelsHigh(CGMainDisplayID()))' 2>/dev/null || true`,
+    { timeoutMs: 6000 },
+  );
+  const parts = res.stdout.trim().split(/\s+/).map(Number);
+  if (parts.length === 2 && parts[0]! > 0 && parts[1]! > 0) {
+    const val = { width: parts[0]!, height: parts[1]!, expiresAt: Date.now() + 60_000 };
+    logicalSizeCache.set(exec.target.id, val);
+    return { width: val.width, height: val.height };
+  }
+  return null;
+}
+
+async function resolveRfbCoords(
+  exec: TargetExecutor,
+  rfbWidth: number,
+  rfbHeight: number,
+  x: number,
+  y: number,
+  coordinateSpace: CoordinateSpace,
+): Promise<{ x: number; y: number }> {
+  if (coordinateSpace === "framebuffer") {
+    return { x, y };
+  }
+  const logical = await getLogicalDisplaySize(exec);
+  if (!logical || logical.width <= 0 || logical.height <= 0) {
+    return { x, y };
+  }
+  const sx = rfbWidth / logical.width;
+  const sy = rfbHeight / logical.height;
+  return {
+    x: Math.round(x * sx),
+    y: Math.round(y * sy),
+  };
 }
 
 export interface InputResult {
@@ -72,12 +124,16 @@ export async function captureScreenshot(
     }
   }
 
+  const logical = await getLogicalDisplaySize(exec).catch(() => null);
   return exec.withRfb(async (client) => {
     const frame = await client.captureFrame(15000);
     return {
       backendUsed: "rfb",
       width: frame.width,
       height: frame.height,
+      logicalWidth: logical?.width,
+      logicalHeight: logical?.height,
+      scaleFactor: logical && logical.width > 0 ? Number((frame.width / logical.width).toFixed(2)) : undefined,
       pngBase64: frame.png.toString("base64"),
       byteLength: frame.png.length,
       desktopName: frame.desktopName,
@@ -94,6 +150,7 @@ export async function performClick(
     clickCount?: number;
     backend?: BackendType;
     isProtectedContext?: boolean;
+    coordinateSpace?: CoordinateSpace;
   },
 ): Promise<InputResult> {
   const backend = await resolveEffectiveBackend(
@@ -103,15 +160,21 @@ export async function performClick(
   );
   const button = opts.button ?? "left";
   const clickCount = opts.clickCount ?? 1;
+  const coordSpace = opts.coordinateSpace ?? "logical";
 
   if (backend === "rfb") {
+    let targetX = opts.x;
+    let targetY = opts.y;
     await exec.withRfb(async (client) => {
-      await client.click(opts.x, opts.y, button, clickCount);
+      const mapped = await resolveRfbCoords(exec, client.width, client.height, opts.x, opts.y, coordSpace);
+      targetX = mapped.x;
+      targetY = mapped.y;
+      await client.click(targetX, targetY, button, clickCount);
     });
     return {
       backendUsed: "rfb",
       action: "click",
-      details: `RFB ${button} click (x${clickCount}) at (${opts.x}, ${opts.y})`,
+      details: `RFB ${button} click (x${clickCount}) at framebuffer (${targetX}, ${targetY}) [input ${coordSpace} (${opts.x}, ${opts.y})]`,
     };
   }
 
@@ -148,17 +211,23 @@ export async function performClick(
 
 export async function performMove(
   exec: TargetExecutor,
-  opts: { x: number; y: number; backend?: BackendType },
+  opts: { x: number; y: number; backend?: BackendType; coordinateSpace?: CoordinateSpace },
 ): Promise<InputResult> {
   const backend = await resolveEffectiveBackend(exec, opts.backend ?? "auto", false);
+  const coordSpace = opts.coordinateSpace ?? "logical";
   if (backend === "rfb") {
+    let targetX = opts.x;
+    let targetY = opts.y;
     await exec.withRfb(async (client) => {
-      await client.move(opts.x, opts.y);
+      const mapped = await resolveRfbCoords(exec, client.width, client.height, opts.x, opts.y, coordSpace);
+      targetX = mapped.x;
+      targetY = mapped.y;
+      await client.move(targetX, targetY);
     });
     return {
       backendUsed: "rfb",
       action: "move",
-      details: `RFB move to (${opts.x}, ${opts.y})`,
+      details: `RFB move to framebuffer (${targetX}, ${targetY})`,
     };
   }
   if (backend === "driverkit") {
@@ -193,12 +262,14 @@ export async function performMove(
 
 export async function performScroll(
   exec: TargetExecutor,
-  opts: { x: number; y: number; deltaY: number; backend?: BackendType },
+  opts: { x: number; y: number; deltaY: number; backend?: BackendType; coordinateSpace?: CoordinateSpace },
 ): Promise<InputResult> {
   const backend = await resolveEffectiveBackend(exec, opts.backend ?? "auto", false);
+  const coordSpace = opts.coordinateSpace ?? "logical";
   if (backend === "rfb") {
     await exec.withRfb(async (client) => {
-      await client.scroll(opts.x, opts.y, opts.deltaY);
+      const mapped = await resolveRfbCoords(exec, client.width, client.height, opts.x, opts.y, coordSpace);
+      await client.scroll(mapped.x, mapped.y, opts.deltaY);
     });
     return {
       backendUsed: "rfb",
@@ -346,8 +417,35 @@ export async function performBrokeredUnlock(
   opts: {
     wakeDisplay?: boolean;
     backend?: BackendType;
+    /**
+     * Safety guard (default true): refuses to type the brokered password unless macOS
+     * is actually locked (`CGSSessionScreenIsLocked == true`) or a protected auth sheet
+     * (`SecurityAgent` / `CoreAuthUI` / `loginwindow`) is active, preventing accidental
+     * password entry into chat apps, editors, or terminals.
+     */
+    requireProtectedTarget?: boolean;
   } = {},
 ): Promise<InputResult> {
+  if (opts.requireProtectedTarget ?? true) {
+    const [health, prompts] = await Promise.all([
+      inspectMacHealth(exec),
+      inspectActivePrompts(exec).catch(() => ({ hasProtectedPrompt: false, prompts: [] })),
+    ]);
+    const hasAuthTarget =
+      health.screenLocked === true ||
+      prompts.prompts.some(
+        (p) =>
+          p.kind === "security-agent" ||
+          p.kind === "keychain" ||
+          p.kind === "loginwindow",
+      );
+    if (!hasAuthTarget) {
+      throw new Error(
+        "Safety guard blocked mac_unlock_session: screen is unlocked and no SecurityAgent, Keychain, or LoginWindow password prompt is active. Refusing to type brokered password into an arbitrary focused window.",
+      );
+    }
+  }
+
   const password = resolveSecret(
     exec.target.loginPasswordRef,
     `macOS login password for ${exec.target.id}`,
@@ -355,7 +453,7 @@ export async function performBrokeredUnlock(
   const backend = await resolveEffectiveBackend(exec, opts.backend ?? "auto", true);
 
   if (opts.wakeDisplay ?? true) {
-    await exec.execShell("caffeinate -u -t 5 >/dev/null 2>&1 || true", {
+    await exec.execShell("nohup caffeinate -u -t 5 </dev/null >/dev/null 2>&1 &", {
       timeoutMs: 5000,
     });
   }

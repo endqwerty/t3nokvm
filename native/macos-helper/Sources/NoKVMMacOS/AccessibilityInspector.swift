@@ -39,6 +39,9 @@ enum AccessibilityInspector {
         "CoreServicesUIAgent": "tcc-consent",
         "UserNotificationCenter": "tcc-consent",
         "universalAccessAuthWarn": "tcc-consent",
+        "CoreAuthUI": "security-agent",
+        "LocalAuthenticationUIAgent": "security-agent",
+        "AuthenticationServicesAgent": "security-agent",
         "loginwindow": "loginwindow",
         "Keychain Circle Notification": "keychain",
     ]

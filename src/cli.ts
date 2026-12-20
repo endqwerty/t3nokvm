@@ -21,6 +21,7 @@ import { getFileVaultStatus, unlockPrebootFileVaultOverSsh } from "./macos/filev
 import { inspectMacHealth, recoverMacServices } from "./macos/health.js";
 import { getKeychainStatus } from "./macos/keychain.js";
 import { startStdioMcpServer } from "./mcp/server.js";
+import { startWebUiServer } from "./ui/server.js";
 import { PolicyEngine, type Capability } from "./security/policy.js";
 import { TargetExecutor } from "./transport/target.js";
 import { runMacVerificationSuite } from "./verify/runner.js";
@@ -67,6 +68,8 @@ function printHelp(): void {
 
 Usage:
   nokvm mcp                                Start stdio MCP server for T3 Code
+  nokvm ui [--target <id>] [--host <ip>] [--port <n>]
+                                           Start live Web KVM + Owner Approval Console (for T3 Code preview or phone)
   nokvm init [--target <id>] [--host <ip>] [--user <macuser>] [--policy <mode>]
                                            Create or update ~/.config/nokvm/config.json
   nokvm doctor [--target <id>]             Check macOS RFB, pboard, Keychain, FileVault, DriverKit
@@ -99,6 +102,17 @@ async function main(): Promise<void> {
   if (cmd === "mcp") {
     await startStdioMcpServer();
     return;
+  }
+
+  if (cmd === "ui") {
+    const ui = await startWebUiServer({
+      targetId: flags.get("target"),
+      host: flags.get("host") ?? "127.0.0.1",
+      port: Number.parseInt(flags.get("port") ?? "4777", 10),
+    });
+    console.log(`nokvm Web KVM & Owner Approval Console running at ${ui.url}`);
+    console.log("Open this URL in T3 Code's preview browser panel or a local browser. Press Ctrl+C to stop.");
+    await new Promise(() => {});
   }
 
   if (cmd === "scenarios") {

@@ -14,9 +14,9 @@ export async function getKeychainStatus(exec: TargetExecutor): Promise<KeychainS
   const res = await exec.execShell(
     [
       `KC=${kc.startsWith("~/") ? `"$HOME/${kc.slice(2)}"` : shellQuote(kc)}`,
-      'SETTINGS=$(security show-keychain-info "$KC" 2>&1 || true)',
+      'SETTINGS=$(security show-keychain-info "$KC" 2>&1); RC=$?',
       'echo "SETTINGS=$SETTINGS"',
-      'if security dump-keychain "$KC" >/dev/null 2>&1; then echo "UNLOCKED=true"; else echo "UNLOCKED=false"; fi',
+      'if [ "$RC" -eq 0 ]; then echo "UNLOCKED=true"; else echo "UNLOCKED=false"; fi',
     ].join("; "),
   );
 

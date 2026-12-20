@@ -35,7 +35,7 @@ export async function inspectMacHealth(exec: TargetExecutor): Promise<MacHealthR
     'if systemextensionsctl list 2>/dev/null | grep -q "Karabiner-DriverKit-VirtualHIDDevice.*activated enabled"; then echo "KARABINER_ACTIVE=true"; else echo "KARABINER_ACTIVE=false"; fi',
     `if [ -x "${helperPath}" ]; then echo "HELPER_OK=true"; else echo "HELPER_OK=false"; fi`,
     `if [ -x "${vhidPath}" ]; then echo "VHID_OK=true"; else echo "VHID_OK=false"; fi`,
-    'python3 -c "import Quartz; d = Quartz.CGSessionCopyCurrentDictionary() or {}; print(\'SCREEN_LOCKED=\' + str(bool(d.get(\'CGSSessionScreenIsLocked\', False))).lower())" 2>/dev/null || echo "SCREEN_LOCKED=unknown"',
+    'if ioreg -n Root -d1 -a 2>/dev/null | grep -A1 CGSSessionScreenIsLocked | grep -q "<true/>"; then echo "SCREEN_LOCKED=true"; else echo "SCREEN_LOCKED=false"; fi',
   ].join("; ");
 
   const res = await exec.execShell(script, { timeoutMs: 12000 });
@@ -156,7 +156,7 @@ export async function recoverMacServices(
   if (options.keepAwakeSeconds && options.keepAwakeSeconds > 0) {
     const secs = Math.min(86400, Math.round(options.keepAwakeSeconds));
     await exec.execShell(
-      `nohup caffeinate -dimsu -t ${secs} >/dev/null 2>&1 &`,
+      `nohup caffeinate -dimsu -t ${secs} </dev/null >/dev/null 2>&1 &`,
       { timeoutMs: 5000 },
     );
     recovered.push(`Started caffeinate keep-awake assertion for ${secs}s`);

@@ -171,6 +171,9 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
                 backendUsed: capture.backendUsed,
                 width: capture.width,
                 height: capture.height,
+                logicalWidth: capture.logicalWidth,
+                logicalHeight: capture.logicalHeight,
+                scaleFactor: capture.scaleFactor,
                 desktopName: capture.desktopName,
                 prompts,
               },
@@ -210,12 +213,16 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
       button: z.enum(["left", "middle", "right"]).optional(),
       clickCount: z.number().int().min(1).max(3).optional(),
       backend: BackendTypeSchema.optional(),
+      coordinateSpace: z
+        .enum(["logical", "framebuffer"])
+        .optional()
+        .describe("Coordinate system: 'logical' (1x Quartz/AX points, auto-scaled for Retina RFB) or 'framebuffer' (raw PNG pixels)"),
       isProtectedPrompt: z
         .boolean()
         .optional()
         .describe("Set true when clicking a macOS TCC, Keychain, SecurityAgent, or System Settings security prompt"),
     },
-    async ({ target, x, y, button, clickCount, backend, isProtectedPrompt }) => {
+    async ({ target, x, y, button, clickCount, backend, coordinateSpace, isProtectedPrompt }) => {
       const config = getConfig();
       const targetCfg = resolveTarget(config, target);
       const probeExec = new TargetExecutor(targetCfg);
@@ -231,6 +238,7 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
         button: button ?? "left",
         clickCount: clickCount ?? 1,
         backend: backend ?? "auto",
+        coordinateSpace: coordinateSpace ?? "logical",
         protectedContext: detected,
       });
 
@@ -240,6 +248,7 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
         button,
         clickCount,
         backend,
+        coordinateSpace,
         isProtectedContext: detected,
       });
 

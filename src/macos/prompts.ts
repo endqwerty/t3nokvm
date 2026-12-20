@@ -35,6 +35,9 @@ const PROTECTED_OWNERS: Record<string, DetectedPrompt["kind"]> = {
   CoreServicesUIAgent: "tcc-consent",
   UserNotificationCenter: "tcc-consent",
   universalAccessAuthWarn: "tcc-consent",
+  CoreAuthUI: "security-agent",
+  LocalAuthenticationUIAgent: "security-agent",
+  AuthenticationServicesAgent: "security-agent",
   loginwindow: "loginwindow",
   "Keychain Circle Notification": "keychain",
 };
@@ -72,7 +75,7 @@ export async function inspectActivePrompts(
     "        name = str(w.get('kCGWindowName', ''))",
     "        layer = int(w.get('kCGWindowLayer', 0))",
     "        b = w.get('kCGWindowBounds', {}) or {}",
-    "        if owner in ('SecurityAgent', 'CoreServicesUIAgent', 'UserNotificationCenter', 'universalAccessAuthWarn', 'loginwindow', 'System Settings', 'System Preferences') and float(b.get('Width', 0)) > 80 and float(b.get('Height', 0)) > 40:",
+    "        if owner in ('SecurityAgent', 'CoreServicesUIAgent', 'UserNotificationCenter', 'universalAccessAuthWarn', 'CoreAuthUI', 'LocalAuthenticationUIAgent', 'AuthenticationServicesAgent', 'loginwindow', 'System Settings', 'System Preferences') and float(b.get('Width', 0)) > 80 and float(b.get('Height', 0)) > 40:",
     "            out.append({'ownerName': owner, 'windowTitle': name, 'pid': int(w.get('kCGWindowOwnerPID', 0)), 'layer': layer, 'bounds': {'x': float(b.get('X', 0)), 'y': float(b.get('Y', 0)), 'width': float(b.get('Width', 0)), 'height': float(b.get('Height', 0))}})",
     "    print(json.dumps(out))",
     "except Exception as e:",
