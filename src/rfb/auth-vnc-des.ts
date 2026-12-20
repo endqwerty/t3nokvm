@@ -186,7 +186,7 @@ export function computeVncDesResponse(challenge16: Buffer, password: string): Bu
     throw new Error(`VNC DES challenge must be 16 bytes, got ${challenge16.length}`);
   }
   const key = Buffer.alloc(8, 0);
-  const pw = Buffer.from(password, "utf8");
+  const pw = Buffer.from(password, "latin1");
   for (let i = 0; i < Math.min(8, pw.length); i++) {
     key[i] = reverseByteBits(pw[i]!);
   }

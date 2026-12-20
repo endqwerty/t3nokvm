@@ -25,6 +25,12 @@ export function bigIntToFixedBytes(value: bigint, length: number): Buffer {
 }
 
 export function modPow(base: bigint, exponent: bigint, modulus: bigint): bigint {
+  if (modulus <= 0n) {
+    throw new Error(`Invalid DH modulus: must be > 0`);
+  }
+  if (exponent < 0n) {
+    throw new Error(`Invalid DH exponent: must be >= 0`);
+  }
   if (modulus === 1n) return 0n;
   let result = 1n;
   let b = base % modulus;
@@ -60,6 +66,9 @@ export function computeAppleARDAuth(
   clientPrivateKey?: Buffer,
 ): AppleDHResponse {
   const { generator, keyLength, prime, serverPublicKey } = challenge;
+  if (!Number.isInteger(keyLength) || keyLength <= 0 || keyLength > 1024) {
+    throw new Error(`Apple ARD DH invalid keyLength: ${keyLength}`);
+  }
   if (prime.length !== keyLength || serverPublicKey.length !== keyLength) {
     throw new Error(
       `Apple ARD DH length mismatch: keyLength=${keyLength}, prime=${prime.length}, serverPub=${serverPublicKey.length}`,
@@ -69,6 +78,15 @@ export function computeAppleARDAuth(
   const g = BigInt(generator);
   const p = bytesToBigInt(prime);
   const serverPub = bytesToBigInt(serverPublicKey);
+  if (p <= 3n) {
+    throw new Error("Apple ARD DH prime must be > 3");
+  }
+  if (g < 2n || g >= p) {
+    throw new Error(`Apple ARD DH generator out of range: ${generator}`);
+  }
+  if (serverPub < 2n || serverPub > p - 2n) {
+    throw new Error("Apple ARD DH server public key is out of valid range");
+  }
 
   const privBytes = clientPrivateKey ?? randomBytes(keyLength);
   let a = bytesToBigInt(privBytes) % (p - 2n);
@@ -87,14 +105,18 @@ export function computeAppleARDAuth(
   const userpass = randomBytes(128);
   const userBuf = Buffer.from(username, "utf8");
   const passBuf = Buffer.from(password, "utf8");
-  const userCopyLen = Math.min(userBuf.length, 63);
-  const passCopyLen = Math.min(passBuf.length, 63);
+  if (userBuf.length > 63) {
+    throw new Error(`Apple ARD username exceeds 63 UTF-8 bytes (${userBuf.length})`);
+  }
+  if (passBuf.length > 63) {
+    throw new Error(`Apple ARD password exceeds 63 UTF-8 bytes (${passBuf.length})`);
+  }
 
-  userBuf.copy(userpass, 0, 0, userCopyLen);
-  userpass[userCopyLen] = 0x00;
+  userBuf.copy(userpass, 0);
+  userpass[userBuf.length] = 0x00;
 
-  passBuf.copy(userpass, 64, 0, passCopyLen);
-  userpass[64 + passCopyLen] = 0x00;
+  passBuf.copy(userpass, 64);
+  userpass[64 + passBuf.length] = 0x00;
 
   const cipher = createCipheriv("aes-128-ecb", aesKey, null);
   cipher.setAutoPadding(false);

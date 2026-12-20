@@ -85,4 +85,40 @@ describe("Apple RFB Security Type 30 (Diffie-Hellman + AES-128-ECB)", () => {
       ),
     ).toThrow(/length mismatch/i);
   });
+
+  it("rejects out-of-range DH parameters and oversized credentials", () => {
+    const prime = Buffer.from(MODP_1536_HEX, "hex");
+    expect(() =>
+      computeAppleARDAuth(
+        {
+          generator: 1,
+          keyLength: prime.length,
+          prime,
+          serverPublicKey: Buffer.alloc(prime.length, 2),
+        },
+        "user",
+        "pass",
+      ),
+    ).toThrow(/generator out of range/i);
+    expect(() =>
+      computeAppleARDAuth(
+        {
+          generator: 2,
+          keyLength: prime.length,
+          prime,
+          serverPublicKey: Buffer.alloc(prime.length, 1).fill(0, 0, prime.length - 1),
+        },
+        "user",
+        "pass",
+      ),
+    ).toThrow(/server public key/i);
+    const serverPub = bigIntToFixedBytes(5n, prime.length);
+    expect(() =>
+      computeAppleARDAuth(
+        { generator: 5, keyLength: prime.length, prime, serverPublicKey: serverPub },
+        "user",
+        "p".repeat(64),
+      ),
+    ).toThrow(/exceeds 63/i);
+  });
 });

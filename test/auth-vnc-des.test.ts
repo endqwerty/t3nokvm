@@ -10,6 +10,13 @@ describe("RFC 6143 VNC DES Authentication (Security Type 2)", () => {
     expect(resp.toString("hex")).toBe("8ca64de9c1b123a78ca64de9c1b123a7");
   });
 
+  it("matches non-zero FIPS 46-3 DES vector using latin1 password bytes", () => {
+    const challenge = Buffer.from("0123456789abcdef0123456789abcdef", "hex");
+    const pw = Buffer.from("c82cea9ed93dfb8f", "hex").toString("latin1");
+    const resp = computeVncDesResponse(challenge, pw);
+    expect(resp.toString("hex")).toBe("85e813540f0ab40585e813540f0ab405");
+  });
+
   it("differs when password changes and truncates beyond 8 bytes per RFC 6143", () => {
     const challenge = Buffer.from("0123456789abcdef0123456789abcdef", "hex");
     const a = computeVncDesResponse(challenge, "12345678");

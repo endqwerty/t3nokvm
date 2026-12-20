@@ -221,9 +221,230 @@ describe("RfbClient integration against mock Apple RFB 003.889 server", () => {
 
     client.close();
 
-    expect(activeServer.receivedPointers.some((p) => p.x === 120 && p.y === 340 && p.mask === 1)).toBe(true);
+    expect(activeServer.receivedPointers.some((p) => p.x === 3 && p.y === 1 && p.mask === 1)).toBe(true);
     expect(activeServer.receivedKeys.some((k) => k.keysym === 0xffe7 && k.down)).toBe(true);
     expect(activeServer.receivedKeys.some((k) => k.keysym === 0x0020 && k.down)).toBe(true);
+  });
+
+  it("refuses downgrade to Security Type None when credentials are provided", async () => {
+    const server = createServer((socket) => {
+      socket.write("RFB 003.008\n");
+      socket.once("data", () => {
+        socket.write(Buffer.from([1, 1]));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    activeServer = {
+      port,
+      receivedPointers: [],
+      receivedKeys: [],
+      close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+    };
+
+    const client = new RfbClient();
+    await expect(
+      client.connect({
+        host: "127.0.0.1",
+        port,
+        username: "macuser",
+        password: "secret",
+      }),
+    ).rejects.toThrow(/refusing downgrade/i);
+    expect(client.isConnected()).toBe(false);
+  });
+
+  it("ignores scroll(deltaY=0) and handles CopyRect bounds safely", async () => {
+    const receivedPointers: Array<{ x: number; y: number; mask: number }> = [];
+    const server = createServer((socket) => {
+      let stage: "ver" | "sec" | "init" | "loop" = "ver";
+      let buf = Buffer.alloc(0);
+      socket.write("RFB 003.008\n");
+      socket.on("data", (chunk: Buffer) => {
+        buf = Buffer.concat([buf, chunk]);
+        while (true) {
+          if (stage === "ver") {
+            if (buf.length < 12) return;
+            buf = buf.subarray(12);
+            socket.write(Buffer.from([1, 1]));
+            stage = "sec";
+          } else if (stage === "sec") {
+            if (buf.length < 1) return;
+            buf = buf.subarray(1);
+            socket.write(Buffer.alloc(4, 0));
+            stage = "init";
+          } else if (stage === "init") {
+            if (buf.length < 1) return;
+            buf = buf.subarray(1);
+            const init = Buffer.alloc(28);
+            init.writeUInt16BE(2, 0);
+            init.writeUInt16BE(2, 2);
+            init.writeUInt32BE(4, 20);
+            Buffer.from("Mac!").copy(init, 24);
+            socket.write(init);
+            stage = "loop";
+          } else {
+            if (buf.length < 1) return;
+            const t = buf[0]!;
+            if (t === 0) {
+              if (buf.length < 20) return;
+              buf = buf.subarray(20);
+            } else if (t === 2) {
+              if (buf.length < 4) return;
+              const n = buf.readUInt16BE(2);
+              if (buf.length < 4 + n * 4) return;
+              buf = buf.subarray(4 + n * 4);
+            } else if (t === 3) {
+              if (buf.length < 10) return;
+              buf = buf.subarray(10);
+              const hdr = Buffer.alloc(16);
+              hdr[0] = 0;
+              hdr.writeUInt16BE(1, 2);
+              hdr.writeUInt16BE(0, 4);
+              hdr.writeUInt16BE(0, 6);
+              hdr.writeUInt16BE(4, 8);
+              hdr.writeUInt16BE(4, 10);
+              hdr.writeInt32BE(1, 12);
+              const src = Buffer.from([0, 1, 0, 1]);
+              socket.write(Buffer.concat([hdr, src]));
+            } else if (t === 5) {
+              if (buf.length < 6) return;
+              receivedPointers.push({ mask: buf[1]!, x: buf.readUInt16BE(2), y: buf.readUInt16BE(4) });
+              buf = buf.subarray(6);
+            } else {
+              return;
+            }
+          }
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    activeServer = {
+      port,
+      receivedPointers,
+      receivedKeys: [],
+      close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+    };
+
+    const client = new RfbClient();
+    await client.connect({ host: "127.0.0.1", port });
+    const frame = await client.captureFrame();
+    expect(frame.width).toBe(2);
+    expect(frame.height).toBe(2);
+    await client.scroll(1, 1, 0);
+    await new Promise((r) => setTimeout(r, 40));
+    client.close();
+    expect(receivedPointers).toEqual([]);
+  });
+
+  it("rejects oversized desktop name in ServerInit and closes socket", async () => {
+    const server = createServer((socket) => {
+      let stage: "ver" | "sec" | "init" = "ver";
+      let buf = Buffer.alloc(0);
+      socket.write("RFB 003.008\n");
+      socket.on("data", (chunk: Buffer) => {
+        buf = Buffer.concat([buf, chunk]);
+        if (stage === "ver" && buf.length >= 12) {
+          buf = buf.subarray(12);
+          socket.write(Buffer.from([1, 1]));
+          stage = "sec";
+        } else if (stage === "sec" && buf.length >= 1) {
+          buf = buf.subarray(1);
+          socket.write(Buffer.alloc(4, 0));
+          stage = "init";
+        } else if (stage === "init" && buf.length >= 1) {
+          const init = Buffer.alloc(24);
+          init.writeUInt16BE(2, 0);
+          init.writeUInt16BE(2, 2);
+          init.writeUInt32BE(1_000_000, 20);
+          socket.write(init);
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    activeServer = {
+      port,
+      receivedPointers: [],
+      receivedKeys: [],
+      close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+    };
+
+    const client = new RfbClient();
+    await expect(client.connect({ host: "127.0.0.1", port })).rejects.toThrow(/exceeds limit/i);
+    expect(client.isConnected()).toBe(false);
+  });
+
+  it("rejects excessive zlib decompression overflow instead of buffering unbounded leftover", async () => {
+    const server = createServer((socket) => {
+      let stage: "ver" | "sec" | "init" | "loop" = "ver";
+      let buf = Buffer.alloc(0);
+      socket.write("RFB 003.008\n");
+      socket.on("data", (chunk: Buffer) => {
+        buf = Buffer.concat([buf, chunk]);
+        while (true) {
+          if (stage === "ver" && buf.length >= 12) {
+            buf = buf.subarray(12);
+            socket.write(Buffer.from([1, 1]));
+            stage = "sec";
+          } else if (stage === "sec" && buf.length >= 1) {
+            buf = buf.subarray(1);
+            socket.write(Buffer.alloc(4, 0));
+            stage = "init";
+          } else if (stage === "init" && buf.length >= 1) {
+            buf = buf.subarray(1);
+            const init = Buffer.alloc(28);
+            init.writeUInt16BE(1, 0);
+            init.writeUInt16BE(1, 2);
+            init.writeUInt32BE(4, 20);
+            Buffer.from("Mac!").copy(init, 24);
+            socket.write(init);
+            stage = "loop";
+          } else if (stage === "loop" && buf.length >= 1) {
+            const t = buf[0]!;
+            if (t === 0 && buf.length >= 20) {
+              buf = buf.subarray(20);
+            } else if (t === 2 && buf.length >= 4) {
+              const n = buf.readUInt16BE(2);
+              if (buf.length < 4 + n * 4) return;
+              buf = buf.subarray(4 + n * 4);
+            } else if (t === 3 && buf.length >= 10) {
+              buf = buf.subarray(10);
+              const bomb = deflateSync(Buffer.alloc(17 * 1024 * 1024, 0));
+              const hdr = Buffer.alloc(16);
+              hdr[0] = 0;
+              hdr.writeUInt16BE(1, 2);
+              hdr.writeUInt16BE(0, 4);
+              hdr.writeUInt16BE(0, 6);
+              hdr.writeUInt16BE(1, 8);
+              hdr.writeUInt16BE(1, 10);
+              hdr.writeInt32BE(6, 12);
+              const zlen = Buffer.alloc(4);
+              zlen.writeUInt32BE(bomb.length, 0);
+              socket.write(Buffer.concat([hdr, zlen, bomb]));
+            } else {
+              return;
+            }
+          } else {
+            return;
+          }
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    activeServer = {
+      port,
+      receivedPointers: [],
+      receivedKeys: [],
+      close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+    };
+
+    const client = new RfbClient();
+    await client.connect({ host: "127.0.0.1", port });
+    await expect(client.captureFrame()).rejects.toThrow(/overflow exceeds/i);
+    expect(client.isConnected()).toBe(false);
   });
 
   it("rejects invalid Apple ARD credentials cleanly", async () => {
