@@ -6,6 +6,25 @@ Born out of [Theo's discussion](https://x.com/theo/status/2134453103634337838) a
 
 ---
 
+## Empirically Verified on Real macOS (2026-12-19)
+
+Tested live on an **Apple Silicon MacBook Air running macOS 15.7.4 Sequoia (SIP ON, FileVault ON)** controlled remotely from Windows over SSH-tunneled Apple RFB Type 30 DH, with **zero external hardware and zero third-party drivers**:
+
+| Test Case | `CGEvent` (`CGEventPost`) | `nokvm` Native RFB (`screensharingd`) |
+| --- | --- | --- |
+| `SecurityAgent` admin password auth (`osascript ... with administrator privileges`) | Blocked | **PASS** (brokered zero-exposure password -> `NOKVM_ADMIN_SUCCESS`) |
+| `SecurityAgent` mouse click (`Cancel`) | Blocked | **PASS** |
+| TCC Privacy Consent (`UserNotificationCenter` Contacts `Don't Allow`) | Blocked | **PASS** |
+| Keychain Access Modal (`Always Allow` / `Deny` / `Allow`) | Blocked | **PASS** (password accepted + `Deny` click dismissed) |
+| System Settings -> Privacy & Security toggle + Touch ID `"Use Password..."` fallback | Blocked | **PASS** |
+| Lock Screen capture + zero-exposure brokered unlock | Blocked | **PASS** (`2940x1912` Retina capture + full unlock) |
+| Hung clipboard daemon (`pboard` frozen via `SIGSTOP`) + auto-recovery | N/A | **PASS** (RFB stayed responsive + `pboard` healed without reboot) |
+| Persistent 4K HiDPI headless display (`CGVirtualDisplay`) | N/A | **PASS** (`3840x2160` Retina virtual display, no HDMI dummy plug) |
+
+Full evidence and remaining hardware-only limitations (cold-boot FileVault on macOS < 26, Recovery/DFU USB flashing, kernel-panic hard power cycling) are documented in [`docs/PROMPT_MATRIX.md`](docs/PROMPT_MATRIX.md).
+
+---
+
 ## What It Solves (Without External Hardware)
 
 1. **Protected macOS Permission Prompts (`SecurityAgent`, TCC, Keychain, System Settings)**
@@ -72,7 +91,11 @@ npm test
    ```bash
    node dist/cli.js print-t3-config
    ```
-4. **Run the empirical macOS prompt verification suite**:
+4. **Open the live Web KVM & Owner Approval Console inside T3 Code** (or browser/phone):
+   ```bash
+   node dist/cli.js ui --target mac --port 4777
+   ```
+5. **Run the empirical macOS prompt verification suite**:
    ```bash
    node dist/cli.js verify --target mac --out ./verify-reports/mac
    ```

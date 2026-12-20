@@ -78,7 +78,21 @@ In T3 Code, register it via `t3_mcp_server_update` (or your T3 Code MCP settings
 
 ---
 
-## Step 4: Owner Authorization Leases & Instant Kill Switch
+## Step 4: Live Web KVM & Owner Approval Console (Inside T3 Code Preview or Phone)
+
+Launch the built-in zero-dependency web console to view and click the Mac screen directly inside T3 Code's preview panel (or on your phone over Tailscale), grant/revoke agent leases with one click, heal `pboard`, and engage the instant Kill Switch:
+
+```bash
+node dist/cli.js ui --target macbook --port 4777
+```
+
+Open `http://127.0.0.1:4777` in T3 Code's browser preview panel (or pass `--host 0.0.0.0` on a private Tailscale network).
+
+You can also install the bundled T3 Code agent skill from `skills/nokvm/SKILL.md` so agents automatically follow the verified unblock loop.
+
+---
+
+## Step 5: Owner Authorization Leases & Instant Kill Switch (CLI)
 
 In the default `owner-approved` policy mode:
 - Agents can always call read-only tools (`mac_status`, `mac_screenshot`, `mac_inspect_prompts`).
