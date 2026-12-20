@@ -1,5 +1,7 @@
+import AppKit
 import ApplicationServices
 import CoreGraphics
+import Darwin
 import Foundation
 
 struct PromptButtonInfo: Codable {
@@ -29,8 +31,20 @@ struct DetectedPromptInfo: Codable {
 
 struct PromptInspectionPayload: Codable {
     let source: String
+    let available: Bool
     let hasProtectedPrompt: Bool
     let prompts: [DetectedPromptInfo]
+    let error: String?
+}
+
+struct FocusInspectionPayload: Codable {
+    let available: Bool
+    let frontmostApp: String
+    let frontmostPid: Int32
+    let focusedRole: String
+    let isSecureTextField: Bool
+    let ownedByProtectedAuth: Bool
+    let error: String?
 }
 
 enum AccessibilityInspector {
@@ -46,10 +60,47 @@ enum AccessibilityInspector {
         "Keychain Circle Notification": "keychain",
     ]
 
+    private static let protectedAuthOwners: Set<String> = [
+        "SecurityAgent",
+        "loginwindow",
+        "CoreServicesUIAgent",
+        "UserNotificationCenter",
+        "LocalAuthenticationUIAgent",
+        "CoreAuthUI",
+        "AuthenticationServicesAgent",
+    ]
+
+    private static func processNames(for pid: pid_t) -> [String] {
+        var names: [String] = []
+        if let running = NSRunningApplication(processIdentifier: pid) {
+            if let localized = running.localizedName, !localized.isEmpty {
+                names.append(localized)
+            }
+            if let execName = running.executableURL?.lastPathComponent, !execName.isEmpty {
+                names.append(execName)
+            }
+        }
+        var buf = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        let len = proc_name(pid, &buf, UInt32(buf.count))
+        if len > 0 {
+            let procName = String(cString: buf)
+            if !procName.isEmpty {
+                names.append(procName)
+            }
+        }
+        return names
+    }
+
     static func inspect() -> PromptInspectionPayload {
         let options: CGWindowListOption = [.optionOnScreenOnly]
         guard let windowList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
-            return PromptInspectionPayload(source: "t3nokvm-macos-helper", hasProtectedPrompt: false, prompts: [])
+            return PromptInspectionPayload(
+                source: "t3nokvm-macos-helper",
+                available: false,
+                hasProtectedPrompt: false,
+                prompts: [],
+                error: "CGWindowListCopyWindowInfo returned nil"
+            )
         }
 
         var prompts: [DetectedPromptInfo] = []
@@ -119,8 +170,126 @@ enum AccessibilityInspector {
 
         return PromptInspectionPayload(
             source: "t3nokvm-macos-helper",
+            available: true,
             hasProtectedPrompt: !prompts.isEmpty,
-            prompts: prompts
+            prompts: prompts,
+            error: nil
+        )
+    }
+
+    static func inspectFocus() -> FocusInspectionPayload {
+        let frontmost = NSWorkspace.shared.frontmostApplication
+        var appName = frontmost?.localizedName ?? frontmost?.executableURL?.lastPathComponent ?? ""
+        var appPid: Int32 = frontmost?.processIdentifier ?? 0
+        var candidateNames: Set<String> = []
+        if let localized = frontmost?.localizedName, !localized.isEmpty {
+            candidateNames.insert(localized)
+        }
+        if let execName = frontmost?.executableURL?.lastPathComponent, !execName.isEmpty {
+            candidateNames.insert(execName)
+        }
+
+        guard AXIsProcessTrusted() else {
+            return FocusInspectionPayload(
+                available: false,
+                frontmostApp: appName,
+                frontmostPid: appPid,
+                focusedRole: "",
+                isSecureTextField: false,
+                ownedByProtectedAuth: false,
+                error: "Accessibility permission (AXIsProcessTrusted) is not granted"
+            )
+        }
+
+        let systemWide = AXUIElementCreateSystemWide()
+        var focusedAppElement: AXUIElement?
+        var focusedAppRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(systemWide, kAXFocusedApplicationAttribute as CFString, &focusedAppRef) == .success,
+           let ref = focusedAppRef,
+           CFGetTypeID(ref) == AXUIElementGetTypeID()
+        {
+            let axApp = unsafeBitCast(ref, to: AXUIElement.self)
+            focusedAppElement = axApp
+            var axPid: pid_t = 0
+            if AXUIElementGetPid(axApp, &axPid) == .success, axPid > 0 {
+                appPid = axPid
+                candidateNames.removeAll()
+                let resolved = processNames(for: axPid)
+                for n in resolved {
+                    candidateNames.insert(n)
+                }
+                if let first = resolved.first {
+                    appName = first
+                }
+                var titleRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(axApp, kAXTitleAttribute as CFString, &titleRef) == .success,
+                   let axTitle = titleRef as? String, !axTitle.isEmpty
+                {
+                    candidateNames.insert(axTitle)
+                    if appName.isEmpty { appName = axTitle }
+                }
+            }
+        }
+
+        var focusedElRef: CFTypeRef?
+        var elErr = AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &focusedElRef)
+        if elErr != .success, let axApp = focusedAppElement {
+            elErr = AXUIElementCopyAttributeValue(axApp, kAXFocusedUIElementAttribute as CFString, &focusedElRef)
+        }
+
+        guard elErr == .success,
+              let elRef = focusedElRef,
+              CFGetTypeID(elRef) == AXUIElementGetTypeID()
+        else {
+            return FocusInspectionPayload(
+                available: false,
+                frontmostApp: appName,
+                frontmostPid: appPid,
+                focusedRole: "",
+                isSecureTextField: false,
+                ownedByProtectedAuth: false,
+                error: "Unable to query kAXFocusedUIElementAttribute (AXError \(elErr.rawValue))"
+            )
+        }
+
+        let focusedElement = unsafeBitCast(elRef, to: AXUIElement.self)
+        var elPid: pid_t = 0
+        if AXUIElementGetPid(focusedElement, &elPid) == .success, elPid > 0 {
+            appPid = elPid
+            candidateNames.removeAll()
+            let resolved = processNames(for: elPid)
+            for n in resolved {
+                candidateNames.insert(n)
+            }
+            if let first = resolved.first {
+                appName = first
+            }
+        }
+
+        var roleRef: CFTypeRef?
+        let role = (AXUIElementCopyAttributeValue(focusedElement, kAXRoleAttribute as CFString, &roleRef) == .success)
+            ? (roleRef as? String ?? "")
+            : ""
+
+        var subroleRef: CFTypeRef?
+        let subrole = (AXUIElementCopyAttributeValue(focusedElement, kAXSubroleAttribute as CFString, &subroleRef) == .success)
+            ? (subroleRef as? String ?? "")
+            : ""
+
+        let isSecureTextField =
+            (role == "AXSecureTextField") ||
+            (subrole == (kAXSecureTextFieldSubrole as String))
+
+        let ownedByProtectedAuth = !candidateNames.isDisjoint(with: protectedAuthOwners)
+
+        return FocusInspectionPayload(
+            available: true,
+            frontmostApp: appName,
+            frontmostPid: appPid,
+            focusedRole: subrole.isEmpty ? role : "\(role):\(subrole)",
+            isSecureTextField: isSecureTextField,
+            ownedByProtectedAuth: ownedByProtectedAuth,
+            error: nil
         )
     }
 

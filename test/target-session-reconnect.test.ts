@@ -114,6 +114,7 @@ describe("TargetSession exponential-backoff auto-reconnect", () => {
       rfbHost: "127.0.0.1",
       rfbPort: port,
       rfbTunnelOverSsh: false,
+      rfbAllowInsecureAuth: true,
     });
 
     const session = new TargetSession(target, {

@@ -25,9 +25,29 @@ export interface DetectedPrompt {
 }
 
 export interface PromptInspectionResult {
-  source: "t3nokvm-macos-helper" | "quartz-window-list";
+  source: "t3nokvm-macos-helper" | "quartz-window-list" | "unavailable";
+  available: boolean;
   hasProtectedPrompt: boolean;
   prompts: DetectedPrompt[];
+  error?: string;
+}
+
+export interface ProtectedPromptDetection {
+  protectedActive: boolean;
+  available: boolean;
+  failClosed: boolean;
+  reason: string;
+  inspection?: PromptInspectionResult;
+}
+
+export interface FocusInspectionResult {
+  available: boolean;
+  frontmostApp: string;
+  frontmostPid: number;
+  focusedRole: string;
+  isSecureTextField: boolean;
+  ownedByProtectedAuth: boolean;
+  error?: string;
 }
 
 const PROTECTED_OWNERS: Record<string, DetectedPrompt["kind"]> = {
@@ -54,21 +74,31 @@ export async function inspectActivePrompts(
   );
   if (helperRes.exitCode === 0 && helperRes.stdout.trim().startsWith("{")) {
     try {
-      const parsed = JSON.parse(helperRes.stdout) as PromptInspectionResult;
+      const parsed = JSON.parse(helperRes.stdout) as Partial<PromptInspectionResult>;
       if (Array.isArray(parsed.prompts)) {
-        return parsed;
+        const available = parsed.available !== false;
+        return {
+          source: available ? "t3nokvm-macos-helper" : "unavailable",
+          available,
+          hasProtectedPrompt: Boolean(parsed.hasProtectedPrompt),
+          prompts: parsed.prompts,
+          error: parsed.error,
+        };
       }
     } catch {
       // Fall through to Quartz window list fallback
     }
   }
 
-  // 2. Fallback: inspect on-screen window list via macOS system python3 + Quartz (or osascript)
+  // 2. Fallback: inspect on-screen window list via macOS system python3 + Quartz
   const py = [
     "import json, sys",
     "try:",
     "    import Quartz",
-    "    wins = Quartz.CGWindowListCopyWindowInfo(Quartz.kCGWindowListOptionOnScreenOnly, Quartz.kCGNullWindowID) or []",
+    "    wins = Quartz.CGWindowListCopyWindowInfo(Quartz.kCGWindowListOptionOnScreenOnly, Quartz.kCGNullWindowID)",
+    "    if wins is None:",
+    "        print(json.dumps({'error': 'CGWindowListCopyWindowInfo returned None'}))",
+    "        sys.exit(2)",
     "    out = []",
     "    for w in wins:",
     "        owner = str(w.get('kCGWindowOwnerName', ''))",
@@ -80,59 +110,194 @@ export async function inspectActivePrompts(
     "    print(json.dumps(out))",
     "except Exception as e:",
     "    print(json.dumps({'error': str(e)}))",
+    "    sys.exit(2)",
   ].join("\n");
 
   const res = await exec.execShell(`python3 -c ${shellQuote(py)}`, {
     timeoutMs: 8000,
   });
 
-  const prompts: DetectedPrompt[] = [];
+  if (res.exitCode !== 0) {
+    return {
+      source: "unavailable",
+      available: false,
+      hasProtectedPrompt: false,
+      prompts: [],
+      error: (res.stdout + " " + res.stderr).trim() || `exit ${res.exitCode}`,
+    };
+  }
+
+  let raw: unknown;
   try {
-    const raw = JSON.parse(res.stdout.trim() || "[]") as unknown;
-    if (Array.isArray(raw)) {
-      for (const item of raw as Array<{
-        ownerName: string;
-        windowTitle: string;
-        pid: number;
-        layer: number;
-        bounds: { x: number; y: number; width: number; height: number };
-      }>) {
-        let kind: DetectedPrompt["kind"] | null =
-          PROTECTED_OWNERS[item.ownerName] ?? null;
-        if (
-          !kind &&
-          (item.ownerName === "System Settings" || item.ownerName === "System Preferences") &&
-          /Privacy|Security|Accessibility|Screen|Disk|Extensions/i.test(item.windowTitle)
-        ) {
-          kind = "system-settings-privacy";
-        }
-        if (kind === "security-agent" && /keychain/i.test(item.windowTitle)) {
-          kind = "keychain";
-        }
-        // Ignore background loginwindow wallpaper layers (layer < 0)
-        if (kind === "loginwindow" && item.layer < 0) {
-          continue;
-        }
-        if (kind) {
-          prompts.push({
-            kind,
-            ownerName: item.ownerName,
-            windowTitle: item.windowTitle,
-            pid: item.pid,
-            bounds: item.bounds,
-            buttons: [],
-            requiresElevatedBackend: true,
-          });
-        }
-      }
+    raw = JSON.parse(res.stdout.trim());
+  } catch (err) {
+    return {
+      source: "unavailable",
+      available: false,
+      hasProtectedPrompt: false,
+      prompts: [],
+      error: `Failed to parse Quartz prompt inspection output: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  if (!Array.isArray(raw)) {
+    const errText =
+      raw && typeof raw === "object" && "error" in raw
+        ? String((raw as { error: unknown }).error)
+        : "Unexpected non-array prompt inspection response";
+    return {
+      source: "unavailable",
+      available: false,
+      hasProtectedPrompt: false,
+      prompts: [],
+      error: errText,
+    };
+  }
+
+  const prompts: DetectedPrompt[] = [];
+  for (const item of raw as Array<{
+    ownerName: string;
+    windowTitle: string;
+    pid: number;
+    layer: number;
+    bounds: { x: number; y: number; width: number; height: number };
+  }>) {
+    let kind: DetectedPrompt["kind"] | null = PROTECTED_OWNERS[item.ownerName] ?? null;
+    if (
+      !kind &&
+      (item.ownerName === "System Settings" || item.ownerName === "System Preferences") &&
+      /Privacy|Security|Accessibility|Screen|Disk|Extensions/i.test(item.windowTitle)
+    ) {
+      kind = "system-settings-privacy";
     }
-  } catch {
-    // Return empty prompt list if Quartz isn't available in Python environment
+    if (kind === "security-agent" && /keychain/i.test(item.windowTitle)) {
+      kind = "keychain";
+    }
+    // Ignore background loginwindow wallpaper layers (layer < 0)
+    if (kind === "loginwindow" && item.layer < 0) {
+      continue;
+    }
+    if (kind) {
+      prompts.push({
+        kind,
+        ownerName: item.ownerName,
+        windowTitle: item.windowTitle,
+        pid: item.pid,
+        bounds: item.bounds,
+        buttons: [],
+        requiresElevatedBackend: true,
+      });
+    }
   }
 
   return {
     source: "quartz-window-list",
+    available: true,
     hasProtectedPrompt: prompts.length > 0,
     prompts,
   };
+}
+
+/**
+ * Fail-closed server-side protected prompt check.
+ * If prompt inspection throws, errors, or returns `available: false`, the display
+ * is treated as protected (`protectedActive: true`).
+ */
+export async function detectProtectedPrompts(
+  exec: TargetExecutor,
+  inspector: (exec: TargetExecutor) => Promise<PromptInspectionResult> = inspectActivePrompts,
+): Promise<ProtectedPromptDetection> {
+  try {
+    const inspection = await inspector(exec);
+    if (!inspection || inspection.available !== true) {
+      return {
+        protectedActive: true,
+        available: false,
+        failClosed: true,
+        reason: `Prompt inspection unavailable (fail-closed): ${inspection?.error ?? "inspector reported available=false"}`,
+        inspection,
+      };
+    }
+    if (inspection.hasProtectedPrompt) {
+      return {
+        protectedActive: true,
+        available: true,
+        failClosed: false,
+        reason: `Protected macOS prompt active (${inspection.prompts.map((p) => p.ownerName).join(", ") || "detected"}).`,
+        inspection,
+      };
+    }
+    return {
+      protectedActive: false,
+      available: true,
+      failClosed: false,
+      reason: "No protected macOS prompt detected.",
+      inspection,
+    };
+  } catch (err) {
+    return {
+      protectedActive: true,
+      available: false,
+      failClosed: true,
+      reason: `Prompt inspection failed (fail-closed): ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
+/**
+ * Inspects the currently focused macOS application and Accessibility UI element via
+ * `t3nokvm-macos inspect-focus`. Always fails closed (`available: false`) if the helper
+ * is missing, exits non-zero, or returns invalid output.
+ */
+export async function inspectFocus(exec: TargetExecutor): Promise<FocusInspectionResult> {
+  const helperPath = exec.target.macosHelperPath ?? "/usr/local/bin/t3nokvm-macos";
+  try {
+    const res = await exec.execShell(
+      `if [ -x ${shellQuote(helperPath)} ]; then ${shellQuote(helperPath)} inspect-focus; else exit 127; fi`,
+      { timeoutMs: 8000 },
+    );
+    if (res.exitCode === 127) {
+      return {
+        available: false,
+        frontmostApp: "",
+        frontmostPid: 0,
+        focusedRole: "",
+        isSecureTextField: false,
+        ownedByProtectedAuth: false,
+        error: `Native helper "${helperPath}" is not installed or not executable.`,
+      };
+    }
+    if (res.exitCode !== 0 || !res.stdout.trim().startsWith("{")) {
+      return {
+        available: false,
+        frontmostApp: "",
+        frontmostPid: 0,
+        focusedRole: "",
+        isSecureTextField: false,
+        ownedByProtectedAuth: false,
+        error: (res.stdout + " " + res.stderr).trim() || `inspect-focus exited ${res.exitCode}`,
+      };
+    }
+
+    const parsed = JSON.parse(res.stdout.trim()) as Partial<FocusInspectionResult>;
+    return {
+      available: parsed.available === true,
+      frontmostApp: typeof parsed.frontmostApp === "string" ? parsed.frontmostApp : "",
+      frontmostPid: typeof parsed.frontmostPid === "number" ? parsed.frontmostPid : 0,
+      focusedRole: typeof parsed.focusedRole === "string" ? parsed.focusedRole : "",
+      isSecureTextField: parsed.isSecureTextField === true,
+      ownedByProtectedAuth: parsed.ownedByProtectedAuth === true,
+      error: typeof parsed.error === "string" ? parsed.error : undefined,
+    };
+  } catch (err) {
+    return {
+      available: false,
+      frontmostApp: "",
+      frontmostPid: 0,
+      focusedRole: "",
+      isSecureTextField: false,
+      ownedByProtectedAuth: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
 }

@@ -41,9 +41,10 @@ export async function getKeychainStatus(exec: TargetExecutor): Promise<KeychainS
 }
 
 /**
- * Unlocks login.keychain-db using the owner-brokered secret.
- * Passes the password to `security unlock-keychain` via a Python helper reading stdin
- * so the password never appears in shell history or remote shell command lines.
+ * Unlocks login.keychain-db strictly via the native zero-argv stdin helper
+ * (`t3nokvm-macos keychain-unlock` -> `SecKeychainUnlock`).
+ * Refuses to fall back to `security unlock-keychain -p`, which would expose
+ * the password in process argv / `ps`.
  */
 export async function unlockKeychain(
   exec: TargetExecutor,
@@ -55,12 +56,19 @@ export async function unlockKeychain(
   const kc = exec.target.keychainPath;
   const helperPath = exec.target.macosHelperPath ?? "/usr/local/bin/t3nokvm-macos";
 
-  // Prefer native Swift helper (`SecKeychainUnlock` reading password directly from stdin,
-  // zero exposure in process argv / `ps`).
   const nativeRes = await exec.execShell(
     `if [ -x ${shellQuote(helperPath)} ]; then ${shellQuote(helperPath)} keychain-unlock --path ${shellQuote(kc)}; else exit 127; fi`,
     { stdin: password + "\n", timeoutMs: 12000 },
   );
+
+  if (nativeRes.exitCode === 127) {
+    throw new Error(
+      `Native helper "${helperPath}" is not installed or not executable on target "${exec.target.id}". ` +
+        `Refusing to fall back to insecure \`security unlock-keychain -p\` (which leaks passwords in argv / ps). ` +
+        `Install t3nokvm-macos on the target Mac using ./scripts/setup-macos-host.sh.`,
+    );
+  }
+
   if (nativeRes.exitCode === 0 && nativeRes.stdout.trim().startsWith("{")) {
     try {
       const parsed = JSON.parse(nativeRes.stdout.trim()) as {
@@ -72,46 +80,16 @@ export async function unlockKeychain(
       return { unlocked: true, message: `Keychain ${kc} unlocked via native Swift helper.` };
     }
   }
-  if (nativeRes.exitCode !== 127) {
-    return {
-      unlocked: false,
-      message: `Native keychain-unlock failed: ${(nativeRes.stdout + " " + nativeRes.stderr).trim()}`,
-    };
-  }
-
-  // Fallback when t3nokvm-macos is not installed on target Mac
-  const py = [
-    "import os, subprocess, sys",
-    "pw = sys.stdin.read().rstrip('\\r\\n')",
-    "kc = os.path.expanduser(sys.argv[1])",
-    "r = subprocess.run(['/usr/bin/security', 'unlock-keychain', '-p', pw, kc], capture_output=True, text=True)",
-    "sys.stdout.write(r.stdout)",
-    "sys.stderr.write(r.stderr)",
-    "sys.exit(r.returncode)",
-  ].join("; ");
-
-  const res = await exec.execShell(`python3 -c ${shellQuote(py)} ${shellQuote(kc)}`, {
-    stdin: password + "\n",
-    timeoutMs: 12000,
-  });
-
-  if (res.exitCode !== 0) {
-    return {
-      unlocked: false,
-      message: `Failed to unlock keychain: ${res.stderr.trim() || `exit ${res.exitCode}`}`,
-    };
-  }
 
   return {
-    unlocked: true,
-    message: `Keychain ${kc} unlocked successfully.`,
+    unlocked: false,
+    message: `Native keychain-unlock failed: ${(nativeRes.stdout + " " + nativeRes.stderr).trim() || `exit ${nativeRes.exitCode}`}`,
   };
 }
 
 /**
- * Prevents macOS from locking the login keychain on sleep/idle/SSH disconnect
- * and optionally configures key partition list so codesign/Xcode/Apple tools stop
- * triggering modal "wants to sign using key" Keychain dialogs.
+ * Prevents macOS from locking the login keychain on sleep/idle/SSH disconnect.
+ * Never passes passwords via CLI arguments (including refusing `security set-key-partition-list -k`).
  */
 export async function hardenHeadlessKeychain(
   exec: TargetExecutor,
@@ -136,32 +114,9 @@ export async function hardenHeadlessKeychain(
   actions.push("Disabled keychain auto-lock timeout and lock-on-sleep");
 
   if (options.configurePartitionList) {
-    const password = resolveSecret(
-      exec.target.loginPasswordRef,
-      `macOS login keychain password for ${exec.target.id}`,
+    actions.push(
+      `Skipped automated set-key-partition-list to avoid passing keychain password in argv (-k). Run interactively on the Mac: security set-key-partition-list -S apple-tool:,apple:,codesign: -s ${kc}`,
     );
-    const py = [
-      "import os, subprocess, sys",
-      "pw = sys.stdin.read().rstrip('\\r\\n')",
-      "kc = os.path.expanduser(sys.argv[1])",
-      "r = subprocess.run(['/usr/bin/security', 'set-key-partition-list', '-S', 'apple-tool:,apple:,codesign:', '-s', '-k', pw, kc], capture_output=True, text=True)",
-      "sys.stdout.write(r.stdout)",
-      "sys.stderr.write(r.stderr)",
-      "sys.exit(r.returncode)",
-    ].join("; ");
-
-    const resPart = await exec.execShell(
-      `python3 -c ${shellQuote(py)} ${shellQuote(kc)}`,
-      { stdin: password + "\n", timeoutMs: 15000 },
-    );
-
-    if (resPart.exitCode === 0) {
-      actions.push("Configured key partition list (apple-tool:,apple:,codesign:)");
-    } else {
-      actions.push(
-        `Skipped/warned on set-key-partition-list: ${resPart.stderr.trim() || `exit ${resPart.exitCode}`}`,
-      );
-    }
   }
 
   return {

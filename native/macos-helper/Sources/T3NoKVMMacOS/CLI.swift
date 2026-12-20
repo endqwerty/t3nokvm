@@ -18,7 +18,7 @@ struct T3NoKVMMacOSMain {
     static func main() async {
         let args = Array(CommandLine.arguments.dropFirst())
         guard let cmd = args.first else {
-            fputs("Usage: t3nokvm-macos <screenshot|inspect-prompts|click|move|scroll|type|key|virtual-display|watchdog|keychain-status|keychain-unlock|corehid-check>\n", stderr)
+            fputs("Usage: t3nokvm-macos <screenshot|inspect-prompts|inspect-focus|authorize-owner|click|move|scroll|type|key|virtual-display|watchdog|keychain-status|keychain-unlock|corehid-check>\n", stderr)
             exit(1)
         }
 
@@ -31,6 +31,16 @@ struct T3NoKVMMacOSMain {
             case "inspect-prompts":
                 let payload = AccessibilityInspector.inspect()
                 emitJSON(payload)
+
+            case "inspect-focus":
+                let payload = AccessibilityInspector.inspectFocus()
+                emitJSON(payload)
+
+            case "authorize-owner":
+                let reason = flagValue(args, "--reason") ?? "Authorize t3nokvm owner action"
+                let res = await OwnerAuthenticator.authorize(reason: reason)
+                emitJSON(res)
+                if !res.authorized { exit(1) }
 
             case "move":
                 let x = Double(flagValue(args, "--x") ?? "0") ?? 0
@@ -98,7 +108,7 @@ struct T3NoKVMMacOSMain {
                 let path = flagValue(args, "--path") ?? "~/Library/Keychains/login.keychain-db"
                 emitJSON(KeychainService.status(path: path))
 
-            case "keychain-unlock":
+            case "keychain-unlock", "unlock-keychain":
                 let path = flagValue(args, "--path") ?? "~/Library/Keychains/login.keychain-db"
                 let res = KeychainService.unlockFromStdin(path: path)
                 emitJSON(res)

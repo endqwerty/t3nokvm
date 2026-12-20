@@ -16,6 +16,11 @@ export interface RfbConnectOptions {
    * so a hung macOS `pboard` daemon never blocks remote screen control.
    */
   ignoreClipboard?: boolean;
+  /**
+   * Explicit opt-in for legacy RFB Security Type 1 (None) or Type 2 (VNC DES).
+   * Defaults to false: only Apple Diffie-Hellman (Type 30) is permitted.
+   */
+  allowInsecureAuth?: boolean;
 }
 
 export interface RfbFrame {
@@ -173,6 +178,19 @@ export class RfbClient {
     this.reader = new BufferedSocketReader(socket);
     this.zlibInflater = createInflate();
 
+    try {
+      await this.completeHandshake(options, timeoutMs);
+    } catch (err) {
+      this.close();
+      throw err;
+    }
+  }
+
+  private async completeHandshake(options: RfbConnectOptions, timeoutMs: number): Promise<void> {
+    if (!this.reader) {
+      throw new Error("RFB reader not initialized");
+    }
+
     // 1. ProtocolVersion handshake
     const versionBuf = await this.reader.readExact(12, timeoutMs);
     this.serverVersion = versionBuf.toString("ascii").trim();
@@ -275,6 +293,24 @@ export class RfbClient {
     if (offered.includes(SEC_APPLE_DH) && options.username && options.password) {
       return SEC_APPLE_DH;
     }
+
+    if (options.allowInsecureAuth !== true) {
+      if (offered.includes(SEC_APPLE_DH)) {
+        throw new Error(
+          "Apple RFB Security Type 30 requires both username and password (refusing insecure RFB auth downgrade).",
+        );
+      }
+      const insecureTypes = offered.filter((t) => t === SEC_NONE || t === SEC_VNC_AUTH);
+      if (insecureTypes.length > 0) {
+        throw new Error(
+          `RFB auth downgrade refused: server offered insecure security type(s) [${insecureTypes.join(", ")}] without Apple DH (Type 30). Set rfbAllowInsecureAuth: true to explicitly opt in.`,
+        );
+      }
+      throw new Error(
+        `No compatible RFB security type offered by server [${offered.join(", ")}]. Apple DH (Type 30) is required by default.`,
+      );
+    }
+
     if (offered.includes(SEC_VNC_AUTH) && options.password) {
       return SEC_VNC_AUTH;
     }

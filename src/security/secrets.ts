@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
-import type { SecretRef } from "../config/schema.js";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import type { SecretRef, TargetConfig } from "../config/schema.js";
 
 /**
  * Resolves owner-configured secrets strictly inside the trusted local process.
@@ -61,4 +61,37 @@ export function resolveSecret(ref: SecretRef | undefined, label: string): string
       return trimmed;
     }
   }
+}
+
+export function inspectSecretRefWarnings(ref: SecretRef | undefined, label: string): string[] {
+  if (!ref) return [];
+  const warnings: string[] = [];
+  if (ref.source === "env") {
+    warnings.push(
+      `Security warning (${label}): secret source "env" (${ref.varName}) exposes credentials to child processes and co-located agents sharing the environment. Prefer macOS "keychain", 1Password "op", or a mode 0600 "file" secret ref.`,
+    );
+  } else if (ref.source === "file" && process.platform !== "win32" && existsSync(ref.path)) {
+    try {
+      const mode = statSync(ref.path).mode & 0o777;
+      if ((mode & 0o077) !== 0) {
+        warnings.push(
+          `Security warning (${label}): secret file "${ref.path}" has overly permissive mode 0${mode.toString(8)}. Run \`chmod 0600 ${ref.path}\`.`,
+        );
+      }
+    } catch {
+      // Ignore stat failures in advisory warning check
+    }
+  }
+  return warnings;
+}
+
+export function inspectTargetSecretWarnings(target: TargetConfig): string[] {
+  return [
+    ...inspectSecretRefWarnings(target.loginPasswordRef, `${target.id}.loginPasswordRef`),
+    ...inspectSecretRefWarnings(target.rfbPasswordRef, `${target.id}.rfbPasswordRef`),
+    ...inspectSecretRefWarnings(
+      target.powerPlug?.authTokenRef,
+      `${target.id}.powerPlug.authTokenRef`,
+    ),
+  ];
 }

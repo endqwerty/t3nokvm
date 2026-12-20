@@ -61,6 +61,7 @@ export class TargetExecutor {
         username,
         password,
         ignoreClipboard: true,
+        allowInsecureAuth: this.target.rfbAllowInsecureAuth ?? false,
       });
 
       return await fn(client);
