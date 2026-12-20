@@ -3,7 +3,6 @@ import { execFileSync } from "node:child_process";
 import { timingSafeEqual } from "node:crypto";
 import {
   accessSync,
-  chmodSync,
   constants as fsConstants,
   existsSync,
   lstatSync,
@@ -61,7 +60,6 @@ import {
 } from "./security/policy.js";
 import { inspectTargetSecretWarnings } from "./security/secrets.js";
 import { evictRfbPool, TargetExecutor } from "./transport/target.js";
-import { startWebUiServer } from "./ui/server.js";
 import { runMacVerificationSuite } from "./verify/runner.js";
 import { VERIFICATION_SCENARIOS } from "./verify/scenarios.js";
 
@@ -185,21 +183,6 @@ export function verifyOwnerCliAuthorization(opts: {
   }
 }
 
-function assertNewFilePath(filePath: string): void {
-  try {
-    const stat = lstatSync(filePath);
-    if (stat.isSymbolicLink()) {
-      throw new Error(`Refusing to write owner token: ${filePath} is a symlink.`);
-    }
-    throw new Error(`Refusing to overwrite existing owner token file: ${filePath}.`);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-      return;
-    }
-    throw err;
-  }
-}
-
 function tryWriteSystemKillSwitchFile(filePath: string, reason: string): boolean {
   try {
     try {
@@ -240,8 +223,6 @@ function formatHelp(): string {
 
 Usage:
   t3nokvm mcp                                Start stdio MCP server for T3 Code
-  t3nokvm ui [--target <id>] [--host <ip>] [--port <n>] [--token-file <path>] [--unsafe-allow-non-loopback]
-                                             Start live Web KVM + Owner Approval Console (loopback-only by default)
   t3nokvm init [--target <id>] [--host <ip>] [--user <macuser>] [--policy <mode>]
                [--password-file <path> | --password-keychain <service:account> | --password-env <VAR>]
                                              Create or update ~/.config/t3nokvm/config.json
@@ -299,57 +280,7 @@ export async function runCli(argv: string[], io: CliRuntimeIo = {}): Promise<voi
   }
 
   if (cmd === "ui") {
-    if (flags.has("token")) {
-      throw new Error(
-        "The --token flag has been removed: the owner UI token is always randomly generated. Use --token-file <path> to store it with mode 0600.",
-      );
-    }
-    const tokenFile = flags.get("token-file");
-    if (!tokenFile && !stdoutIsTTY) {
-      throw new Error(
-        "Refusing to print raw owner token to non-TTY stdout. Run `t3nokvm ui` in an interactive terminal or pass `--token-file <path>` (written with mode 0600).",
-      );
-    }
-    if (tokenFile) {
-      assertNewFilePath(resolve(tokenFile));
-    }
-
-    const ui = await startWebUiServer({
-      targetId: flags.get("target"),
-      host: flags.get("host") ?? "127.0.0.1",
-      port: Number.parseInt(flags.get("port") ?? "4777", 10),
-      unsafeAllowNonLoopback: flags.get("unsafe-allow-non-loopback") === "true",
-    });
-
-    if (tokenFile) {
-      const resolvedTokenFile = resolve(tokenFile);
-      mkdirSync(dirname(resolvedTokenFile), { recursive: true });
-      try {
-        writeFileSync(resolvedTokenFile, ui.ownerToken + "\n", {
-          flag: "wx",
-          mode: 0o600,
-        });
-        if (platform !== "win32") {
-          chmodSync(resolvedTokenFile, 0o600);
-        }
-      } catch (err) {
-        await ui.close();
-        throw err;
-      }
-      stdout(`t3nokvm Web KVM & Owner Approval Console listening at ${ui.url}`);
-      stdout(`Owner token written to ${resolvedTokenFile} (mode 0600).`);
-    } else {
-      stdout(`t3nokvm Web KVM & Owner Approval Console listening at ${ui.url}`);
-      stdout(`Authenticated Owner URL (open in T3 Code preview or browser):`);
-      stdout(`  ${ui.authUrl}`);
-    }
-    stdout("Press Ctrl+C to stop.");
-
-    if (io.waitForever === false) {
-      await ui.close();
-      return;
-    }
-    await new Promise(() => {});
+    throw new Error("The Web KVM console (`t3nokvm ui`) has been permanently removed from this build.");
   }
 
   if (cmd === "scenarios") {

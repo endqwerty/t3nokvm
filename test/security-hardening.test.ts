@@ -516,36 +516,17 @@ describe("Security Hardening Audit Regressions", () => {
       }),
     ).not.toThrow();
 
-    // Non-TTY `ui` without --token-file MUST refuse to print raw owner token to stdout
-    saveConfig(
-      T3NoKVMConfigSchema.parse({
-        defaultTarget: "mac",
-        policyMode: "owner-approved",
-        targets: { mac: { id: "mac", mode: "ssh", host: "127.0.0.1" } },
-      }),
-    );
+    // `t3nokvm ui` is permanently removed and must never start or write a token file
+    const tokenFile = join(dir, "ui-owner.token");
     await expect(
-      runCli(["ui", "--target", "mac", "--port", "0"], {
+      runCli(["ui", "--target", "mac", "--port", "0", "--token-file", tokenFile], {
         stdoutIsTTY: false,
         waitForever: false,
         stdout: () => {},
         stderr: () => {},
       }),
-    ).rejects.toThrow(/non-TTY stdout/i);
-
-    // Non-TTY `ui` WITH --token-file writes token to file and NEVER leaks raw token to stdout
-    const tokenFile = join(dir, "ui-owner.token");
-    const uiStdout: string[] = [];
-    await runCli(["ui", "--target", "mac", "--port", "0", "--token-file", tokenFile], {
-      stdoutIsTTY: false,
-      waitForever: false,
-      stdout: (l) => uiStdout.push(l),
-      stderr: () => {},
-    });
-    expect(existsSync(tokenFile)).toBe(true);
-    const writtenToken = readFileSync(tokenFile, "utf8").trim();
-    expect(writtenToken).toMatch(/^t3nokvm_owner_/);
-    expect(uiStdout.join("\n")).not.toContain(writtenToken);
+    ).rejects.toThrow(/permanently removed/i);
+    expect(existsSync(tokenFile)).toBe(false);
   });
 
   it("enforces asymmetric Ed25519 lease signing so an unprivileged verifier with only owner.pub can verify but never forge", () => {
