@@ -26,6 +26,7 @@ export interface DetectedPrompt {
 
 export interface PromptInspectionResult {
   source: "t3nokvm-macos-helper" | "quartz-window-list";
+  axTrusted?: boolean;
   hasProtectedPrompt: boolean;
   prompts: DetectedPrompt[];
 }

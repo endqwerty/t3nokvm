@@ -1,4 +1,5 @@
 import type { BackendType } from "../config/schema.js";
+import { downscaleRgba, encodeRgbaToPng } from "../rfb/png.js";
 import { resolveSecret } from "../security/secrets.js";
 import { shellQuote, type TargetExecutor } from "../transport/target.js";
 import { inspectMacHealth } from "./health.js";
@@ -10,6 +11,8 @@ export interface CaptureResult {
   backendUsed: "rfb" | "screencapturekit";
   width: number;
   height: number;
+  framebufferWidth?: number;
+  framebufferHeight?: number;
   logicalWidth?: number;
   logicalHeight?: number;
   scaleFactor?: number;
@@ -27,6 +30,26 @@ export async function getLogicalDisplaySize(
   if (cached && cached.expiresAt > Date.now()) {
     return { width: cached.width, height: cached.height };
   }
+
+  // Prefer compiled Swift helper (~5ms) over JIT `swift -e` (~1.5s)
+  const helperPath = exec.target.macosHelperPath ?? "/usr/local/bin/t3nokvm-macos";
+  const helperRes = await exec.execShell(
+    `if [ -x ${shellQuote(helperPath)} ]; then ${shellQuote(helperPath)} display-size 2>/dev/null || true; fi`,
+    { timeoutMs: 4000 },
+  );
+  if (helperRes.exitCode === 0 && helperRes.stdout.trim().startsWith("{")) {
+    try {
+      const parsed = JSON.parse(helperRes.stdout.trim()) as { width?: number; height?: number };
+      if (parsed.width && parsed.width > 0 && parsed.height && parsed.height > 0) {
+        const val = { width: parsed.width, height: parsed.height, expiresAt: Date.now() + 60_000 };
+        logicalSizeCache.set(exec.target.id, val);
+        return { width: val.width, height: val.height };
+      }
+    } catch {
+      // Fall through to swift -e
+    }
+  }
+
   const res = await exec.execShell(
     `swift -e 'import CoreGraphics; print(CGDisplayPixelsWide(CGMainDisplayID()), CGDisplayPixelsHigh(CGMainDisplayID()))' 2>/dev/null || true`,
     { timeoutMs: 6000 },
@@ -100,6 +123,7 @@ export async function resolveEffectiveBackend(
 export async function captureScreenshot(
   exec: TargetExecutor,
   preferScreenCaptureKit = false,
+  opts: { maxWidth?: number } = {},
 ): Promise<CaptureResult> {
   if (preferScreenCaptureKit) {
     const helperPath = exec.target.macosHelperPath ?? "/usr/local/bin/t3nokvm-macos";
@@ -127,15 +151,29 @@ export async function captureScreenshot(
   const logical = await getLogicalDisplaySize(exec).catch(() => null);
   return exec.withRfb(async (client) => {
     const frame = await client.captureFrame(15000);
+    const maxWidth = opts.maxWidth ?? 0;
+    let outWidth = frame.width;
+    let outHeight = frame.height;
+    let pngBuf = frame.png;
+
+    if (maxWidth > 0 && frame.width > maxWidth) {
+      outWidth = maxWidth;
+      outHeight = Math.max(1, Math.round((frame.height * maxWidth) / frame.width));
+      const scaled = downscaleRgba(frame.rgba, frame.width, frame.height, outWidth, outHeight);
+      pngBuf = encodeRgbaToPng(scaled, outWidth, outHeight);
+    }
+
     return {
       backendUsed: "rfb",
-      width: frame.width,
-      height: frame.height,
+      width: outWidth,
+      height: outHeight,
+      framebufferWidth: frame.width,
+      framebufferHeight: frame.height,
       logicalWidth: logical?.width,
       logicalHeight: logical?.height,
       scaleFactor: logical && logical.width > 0 ? Number((frame.width / logical.width).toFixed(2)) : undefined,
-      pngBase64: frame.png.toString("base64"),
-      byteLength: frame.png.length,
+      pngBase64: pngBuf.toString("base64"),
+      byteLength: pngBuf.length,
       desktopName: frame.desktopName,
     };
   });

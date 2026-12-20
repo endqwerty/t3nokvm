@@ -29,6 +29,7 @@ struct DetectedPromptInfo: Codable {
 
 struct PromptInspectionPayload: Codable {
     let source: String
+    let axTrusted: Bool
     let hasProtectedPrompt: Bool
     let prompts: [DetectedPromptInfo]
 }
@@ -47,9 +48,10 @@ enum AccessibilityInspector {
     ]
 
     static func inspect() -> PromptInspectionPayload {
+        let trusted = AXIsProcessTrusted()
         let options: CGWindowListOption = [.optionOnScreenOnly]
         guard let windowList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
-            return PromptInspectionPayload(source: "t3nokvm-macos-helper", hasProtectedPrompt: false, prompts: [])
+            return PromptInspectionPayload(source: "t3nokvm-macos-helper", axTrusted: trusted, hasProtectedPrompt: false, prompts: [])
         }
 
         var prompts: [DetectedPromptInfo] = []
@@ -119,6 +121,7 @@ enum AccessibilityInspector {
 
         return PromptInspectionPayload(
             source: "t3nokvm-macos-helper",
+            axTrusted: trusted,
             hasProtectedPrompt: !prompts.isEmpty,
             prompts: prompts
         )

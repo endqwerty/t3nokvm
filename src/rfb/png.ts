@@ -67,3 +67,56 @@ export function encodeRgbaToPng(
     makeChunk("IEND", Buffer.alloc(0)),
   ]);
 }
+
+/**
+ * Downscales an RGBA buffer to (dstWidth, dstHeight) using fast bilinear sampling.
+ * Keeps screenshot payloads compact on 4K/5K Retina displays for MCP/LLM clients.
+ */
+export function downscaleRgba(
+  rgba: Uint8Array,
+  srcWidth: number,
+  srcHeight: number,
+  dstWidth: number,
+  dstHeight: number,
+): Buffer {
+  if (dstWidth === srcWidth && dstHeight === srcHeight) {
+    return Buffer.from(rgba);
+  }
+  const out = Buffer.allocUnsafe(dstWidth * dstHeight * 4);
+  const scaleX = srcWidth / dstWidth;
+  const scaleY = srcHeight / dstHeight;
+
+  for (let y = 0; y < dstHeight; y++) {
+    const sy = (y + 0.5) * scaleY - 0.5;
+    const y0 = Math.max(0, Math.min(srcHeight - 1, Math.floor(sy)));
+    const y1 = Math.min(srcHeight - 1, y0 + 1);
+    const fy = Math.max(0, Math.min(1, sy - y0));
+    const row0 = y0 * srcWidth * 4;
+    const row1 = y1 * srcWidth * 4;
+    const dstRow = y * dstWidth * 4;
+
+    for (let x = 0; x < dstWidth; x++) {
+      const sx = (x + 0.5) * scaleX - 0.5;
+      const x0 = Math.max(0, Math.min(srcWidth - 1, Math.floor(sx)));
+      const x1 = Math.min(srcWidth - 1, x0 + 1);
+      const fx = Math.max(0, Math.min(1, sx - x0));
+
+      const i00 = row0 + x0 * 4;
+      const i10 = row0 + x1 * 4;
+      const i01 = row1 + x0 * 4;
+      const i11 = row1 + x1 * 4;
+
+      const w00 = (1 - fx) * (1 - fy);
+      const w10 = fx * (1 - fy);
+      const w01 = (1 - fx) * fy;
+      const w11 = fx * fy;
+
+      const d = dstRow + x * 4;
+      out[d] = Math.round(rgba[i00]! * w00 + rgba[i10]! * w10 + rgba[i01]! * w01 + rgba[i11]! * w11);
+      out[d + 1] = Math.round(rgba[i00 + 1]! * w00 + rgba[i10 + 1]! * w10 + rgba[i01 + 1]! * w01 + rgba[i11 + 1]! * w11);
+      out[d + 2] = Math.round(rgba[i00 + 2]! * w00 + rgba[i10 + 2]! * w10 + rgba[i01 + 2]! * w01 + rgba[i11 + 2]! * w11);
+      out[d + 3] = 255;
+    }
+  }
+  return out;
+}

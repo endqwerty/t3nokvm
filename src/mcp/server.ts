@@ -40,7 +40,7 @@ import { executePowerCycle } from "../power/provider.js";
 import { sendWakeOnLan } from "../power/wol.js";
 import { AuditLogger } from "../security/audit.js";
 import { PolicyEngine, type Capability } from "../security/policy.js";
-import { TargetExecutor } from "../transport/target.js";
+import { evictRfbPool, TargetExecutor } from "../transport/target.js";
 import { runMacVerificationSuite } from "../verify/runner.js";
 
 export interface CreateServerOptions {
@@ -79,6 +79,7 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
 
     const decision = policy.evaluate(capability, target.id);
     if (!decision.allowed) {
+      evictRfbPool(target.id);
       audit.record({
         actor,
         target: target.id,
@@ -101,7 +102,7 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
       metadata,
     });
 
-    return { config, exec: new TargetExecutor(target), audit, policy };
+    return { config, exec: new TargetExecutor(target, { poolRfb: true }), audit, policy };
   }
 
   // 1. mac_status
@@ -154,13 +155,20 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
         .boolean()
         .optional()
         .describe("Use ScreenCaptureKit via t3nokvm-macos helper when available instead of RFB"),
+      maxWidth: z
+        .number()
+        .int()
+        .min(0)
+        .optional()
+        .describe("Maximum returned PNG width in pixels (default 1920 to keep 4K/5K payloads compact; pass 0 for full native resolution)"),
     },
-    async ({ target, preferScreenCaptureKit }) => {
+    async ({ target, preferScreenCaptureKit, maxWidth }) => {
       const { exec } = guard("observe", "mac_screenshot", target, {
         preferScreenCaptureKit: Boolean(preferScreenCaptureKit),
+        maxWidth: maxWidth ?? 1920,
       });
       const [capture, prompts] = await Promise.all([
-        captureScreenshot(exec, Boolean(preferScreenCaptureKit)),
+        captureScreenshot(exec, Boolean(preferScreenCaptureKit), { maxWidth: maxWidth ?? 1920 }),
         inspectActivePrompts(exec).catch(() => null),
       ]);
 
@@ -178,6 +186,8 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
                 backendUsed: capture.backendUsed,
                 width: capture.width,
                 height: capture.height,
+                framebufferWidth: capture.framebufferWidth,
+                framebufferHeight: capture.framebufferHeight,
                 logicalWidth: capture.logicalWidth,
                 logicalHeight: capture.logicalHeight,
                 scaleFactor: capture.scaleFactor,
@@ -316,17 +326,26 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
       isProtectedPrompt: z.boolean().optional(),
     },
     async ({ target, text, pressEnter, backend, isProtectedPrompt }) => {
-      const cap: Capability = isProtectedPrompt ? "protected-prompt" : "input";
+      const config = getConfig();
+      const targetCfg = resolveTarget(config, target);
+      const probeExec = new TargetExecutor(targetCfg);
+      const detected = isProtectedPrompt
+        ? true
+        : (await inspectActivePrompts(probeExec).catch(() => ({ hasProtectedPrompt: false })))
+            .hasProtectedPrompt;
+
+      const cap: Capability = detected ? "protected-prompt" : "input";
       const { exec } = guard(cap, "mac_type", target, {
         length: text.length,
         pressEnter: Boolean(pressEnter),
         backend: backend ?? "auto",
+        protectedContext: detected,
       });
       const res = await performTypeText(exec, {
         text,
         pressEnter,
         backend,
-        isProtectedContext: Boolean(isProtectedPrompt),
+        isProtectedContext: detected,
       });
       return {
         content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
@@ -345,12 +364,24 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
       isProtectedPrompt: z.boolean().optional(),
     },
     async ({ target, shortcut, backend, isProtectedPrompt }) => {
-      const cap: Capability = isProtectedPrompt ? "protected-prompt" : "input";
-      const { exec } = guard(cap, "mac_key", target, { shortcut, backend });
+      const config = getConfig();
+      const targetCfg = resolveTarget(config, target);
+      const probeExec = new TargetExecutor(targetCfg);
+      const detected = isProtectedPrompt
+        ? true
+        : (await inspectActivePrompts(probeExec).catch(() => ({ hasProtectedPrompt: false })))
+            .hasProtectedPrompt;
+
+      const cap: Capability = detected ? "protected-prompt" : "input";
+      const { exec } = guard(cap, "mac_key", target, {
+        shortcut,
+        backend,
+        protectedContext: detected,
+      });
       const res = await performKeyShortcut(exec, {
         shortcut,
         backend,
-        isProtectedContext: Boolean(isProtectedPrompt),
+        isProtectedContext: detected,
       });
       return {
         content: [{ type: "text", text: JSON.stringify(res, null, 2) }],

@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 func flagValue(_ args: [String], _ name: String) -> String? {
@@ -31,6 +32,12 @@ struct T3NoKVMMacOSMain {
             case "inspect-prompts":
                 let payload = AccessibilityInspector.inspect()
                 emitJSON(payload)
+
+            case "display-size":
+                let mainId = CGMainDisplayID()
+                let w = Int(CGDisplayPixelsWide(mainId))
+                let h = Int(CGDisplayPixelsHigh(mainId))
+                print("{\"width\":\(w),\"height\":\(h)}")
 
             case "move":
                 let x = Double(flagValue(args, "--x") ?? "0") ?? 0
