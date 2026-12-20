@@ -10,7 +10,7 @@ struct ScreenshotPayload: Codable {
 }
 
 enum ScreenCaptureHelper {
-    static func captureMainDisplayBase64() async throws -> ScreenshotPayload {
+    static func captureMainDisplayBase64(maxWidth: Int? = nil) async throws -> ScreenshotPayload {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         guard let display = content.displays.first else {
             throw NSError(
@@ -22,8 +22,13 @@ enum ScreenCaptureHelper {
 
         let filter = SCContentFilter(display: display, excludingWindows: [])
         let config = SCStreamConfiguration()
-        config.width = display.width
-        config.height = display.height
+        if let maxW = maxWidth, maxW > 0, display.width > maxW {
+            config.width = maxW
+            config.height = max(1, Int((Double(display.height) * Double(maxW) / Double(display.width)).rounded()))
+        } else {
+            config.width = display.width
+            config.height = display.height
+        }
         config.capturesAudio = false
         config.showsCursor = true
 

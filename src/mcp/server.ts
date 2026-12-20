@@ -154,13 +154,21 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
         .boolean()
         .optional()
         .describe("Use ScreenCaptureKit via t3nokvm-macos helper when available instead of RFB"),
+      maxWidth: z
+        .number()
+        .int()
+        .min(0)
+        .optional()
+        .describe("Maximum returned PNG width in pixels (default 1920 to keep 4K/5K payloads compact; pass 0 for native resolution)"),
     },
-    async ({ target, preferScreenCaptureKit }) => {
+    async ({ target, preferScreenCaptureKit, maxWidth }) => {
+      const effectiveMaxWidth = maxWidth ?? 1920;
       const { exec } = guard("observe", "mac_screenshot", target, {
         preferScreenCaptureKit: Boolean(preferScreenCaptureKit),
+        maxWidth: effectiveMaxWidth,
       });
       const [capture, prompts] = await Promise.all([
-        captureScreenshot(exec, Boolean(preferScreenCaptureKit)),
+        captureScreenshot(exec, Boolean(preferScreenCaptureKit), { maxWidth: effectiveMaxWidth }),
         inspectActivePrompts(exec).catch(() => null),
       ]);
 
@@ -178,9 +186,13 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
                 backendUsed: capture.backendUsed,
                 width: capture.width,
                 height: capture.height,
+                framebufferWidth: capture.framebufferWidth,
+                framebufferHeight: capture.framebufferHeight,
                 logicalWidth: capture.logicalWidth,
                 logicalHeight: capture.logicalHeight,
                 scaleFactor: capture.scaleFactor,
+                imageScaleToLogical: capture.imageScaleToLogical,
+                imageScaleToFramebuffer: capture.imageScaleToFramebuffer,
                 desktopName: capture.desktopName,
                 prompts,
               },
@@ -221,9 +233,9 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
       clickCount: z.number().int().min(1).max(3).optional(),
       backend: BackendTypeSchema.optional(),
       coordinateSpace: z
-        .enum(["logical", "framebuffer"])
+        .enum(["logical", "framebuffer", "image"])
         .optional()
-        .describe("Coordinate system: 'logical' (1x Quartz/AX points, auto-scaled for Retina RFB) or 'framebuffer' (raw PNG pixels)"),
+        .describe("Coordinate system: 'logical' (1x Quartz/AX points), 'framebuffer' (unscaled RFB pixels), or 'image' (pixels read from the last mac_screenshot PNG)"),
       isProtectedPrompt: z
         .boolean()
         .optional()
@@ -274,10 +286,19 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
       x: z.number(),
       y: z.number(),
       backend: BackendTypeSchema.optional(),
+      coordinateSpace: z
+        .enum(["logical", "framebuffer", "image"])
+        .optional()
+        .describe("Coordinate system: 'logical' (1x Quartz/AX points), 'framebuffer' (unscaled RFB pixels), or 'image' (pixels read from the last mac_screenshot PNG)"),
     },
-    async ({ target, x, y, backend }) => {
-      const { exec } = guard("input", "mac_move", target, { x, y, backend });
-      const res = await performMove(exec, { x, y, backend });
+    async ({ target, x, y, backend, coordinateSpace }) => {
+      const { exec } = guard("input", "mac_move", target, {
+        x,
+        y,
+        backend,
+        coordinateSpace: coordinateSpace ?? "logical",
+      });
+      const res = await performMove(exec, { x, y, backend, coordinateSpace });
       return {
         content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
       };
@@ -294,10 +315,20 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
       y: z.number(),
       deltaY: z.number().int(),
       backend: BackendTypeSchema.optional(),
+      coordinateSpace: z
+        .enum(["logical", "framebuffer", "image"])
+        .optional()
+        .describe("Coordinate system: 'logical' (1x Quartz/AX points), 'framebuffer' (unscaled RFB pixels), or 'image' (pixels read from the last mac_screenshot PNG)"),
     },
-    async ({ target, x, y, deltaY, backend }) => {
-      const { exec } = guard("input", "mac_scroll", target, { x, y, deltaY, backend });
-      const res = await performScroll(exec, { x, y, deltaY, backend });
+    async ({ target, x, y, deltaY, backend, coordinateSpace }) => {
+      const { exec } = guard("input", "mac_scroll", target, {
+        x,
+        y,
+        deltaY,
+        backend,
+        coordinateSpace: coordinateSpace ?? "logical",
+      });
+      const res = await performScroll(exec, { x, y, deltaY, backend, coordinateSpace });
       return {
         content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
       };

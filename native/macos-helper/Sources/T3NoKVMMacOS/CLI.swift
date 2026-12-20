@@ -1,4 +1,12 @@
+import CoreGraphics
 import Foundation
+
+struct DisplaySizePayload: Codable {
+    let width: Int
+    let height: Int
+    let pixelWidth: Int
+    let pixelHeight: Int
+}
 
 func flagValue(_ args: [String], _ name: String) -> String? {
     guard let idx = args.firstIndex(of: name), idx + 1 < args.count else { return nil }
@@ -18,19 +26,35 @@ struct T3NoKVMMacOSMain {
     static func main() async {
         let args = Array(CommandLine.arguments.dropFirst())
         guard let cmd = args.first else {
-            fputs("Usage: t3nokvm-macos <screenshot|inspect-prompts|click|move|scroll|type|key|virtual-display|watchdog|keychain-status|keychain-unlock|corehid-check>\n", stderr)
+            fputs("Usage: t3nokvm-macos <screenshot|inspect-prompts|display-size|click|move|scroll|type|key|virtual-display|watchdog|keychain-status|keychain-unlock|corehid-check>\n", stderr)
             exit(1)
         }
 
         do {
             switch cmd {
             case "screenshot":
-                let payload = try await ScreenCaptureHelper.captureMainDisplayBase64()
+                let maxWidth = flagValue(args, "--max-width").flatMap(Int.init)
+                let payload = try await ScreenCaptureHelper.captureMainDisplayBase64(maxWidth: maxWidth)
                 emitJSON(payload)
 
             case "inspect-prompts":
                 let payload = AccessibilityInspector.inspect()
                 emitJSON(payload)
+
+            case "display-size":
+                let mainId = CGMainDisplayID()
+                let bounds = CGDisplayBounds(mainId)
+                let width = Int(bounds.size.width.rounded())
+                let height = Int(bounds.size.height.rounded())
+                let mode = CGDisplayCopyDisplayMode(mainId)
+                let pixelWidth = mode?.pixelWidth ?? width
+                let pixelHeight = mode?.pixelHeight ?? height
+                emitJSON(DisplaySizePayload(
+                    width: width,
+                    height: height,
+                    pixelWidth: pixelWidth,
+                    pixelHeight: pixelHeight
+                ))
 
             case "move":
                 let x = Double(flagValue(args, "--x") ?? "0") ?? 0

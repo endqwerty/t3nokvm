@@ -29,6 +29,7 @@ struct DetectedPromptInfo: Codable {
 
 struct PromptInspectionPayload: Codable {
     let source: String
+    let axTrusted: Bool
     let hasProtectedPrompt: Bool
     let prompts: [DetectedPromptInfo]
 }
@@ -47,9 +48,10 @@ enum AccessibilityInspector {
     ]
 
     static func inspect() -> PromptInspectionPayload {
+        let trusted = AXIsProcessTrusted()
         let options: CGWindowListOption = [.optionOnScreenOnly]
         guard let windowList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
-            return PromptInspectionPayload(source: "t3nokvm-macos-helper", hasProtectedPrompt: false, prompts: [])
+            return PromptInspectionPayload(source: "t3nokvm-macos-helper", axTrusted: trusted, hasProtectedPrompt: false, prompts: [])
         }
 
         var prompts: [DetectedPromptInfo] = []
@@ -62,10 +64,10 @@ enum AccessibilityInspector {
             let pid = pid_t(win[kCGWindowOwnerPID as String] as? Int32 ?? 0)
 
             guard let boundsDict = win[kCGWindowBounds as String] as? [String: Any],
-                  let x = boundsDict["X"] as? Double,
-                  let y = boundsDict["Y"] as? Double,
-                  let width = boundsDict["Width"] as? Double,
-                  let height = boundsDict["Height"] as? Double,
+                  let x = (boundsDict["X"] as? NSNumber)?.doubleValue,
+                  let y = (boundsDict["Y"] as? NSNumber)?.doubleValue,
+                  let width = (boundsDict["Width"] as? NSNumber)?.doubleValue,
+                  let height = (boundsDict["Height"] as? NSNumber)?.doubleValue,
                   width > 80, height > 40
             else {
                 continue
@@ -119,21 +121,33 @@ enum AccessibilityInspector {
 
         return PromptInspectionPayload(
             source: "t3nokvm-macos-helper",
+            axTrusted: trusted,
             hasProtectedPrompt: !prompts.isEmpty,
             prompts: prompts
         )
     }
 
+    private static let maxVisitedNodes = 500
+
     private static func collectButtons(for pid: pid_t) -> [PromptButtonInfo] {
         guard AXIsProcessTrusted() else { return [] }
         let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 1.5)
         var result: [PromptButtonInfo] = []
-        walkAX(element: app, depth: 0, maxDepth: 8, out: &result)
+        var visited = 0
+        walkAX(element: app, depth: 0, maxDepth: 8, visited: &visited, out: &result)
         return result
     }
 
-    private static func walkAX(element: AXUIElement, depth: Int, maxDepth: Int, out: inout [PromptButtonInfo]) {
-        if depth > maxDepth { return }
+    private static func walkAX(
+        element: AXUIElement,
+        depth: Int,
+        maxDepth: Int,
+        visited: inout Int,
+        out: inout [PromptButtonInfo]
+    ) {
+        if depth > maxDepth || visited >= maxVisitedNodes { return }
+        visited += 1
 
         var roleRef: CFTypeRef?
         let role = (AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleRef) == .success)
@@ -156,21 +170,26 @@ enum AccessibilityInspector {
             if !label.isEmpty,
                AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &posRef) == .success,
                AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeRef) == .success,
-               let posVal = posRef, let sizeVal = sizeRef
+               let posVal = posRef,
+               let sizeVal = sizeRef,
+               CFGetTypeID(posVal) == AXValueGetTypeID(),
+               CFGetTypeID(sizeVal) == AXValueGetTypeID()
             {
+                let posAX = posVal as! AXValue
+                let sizeAX = sizeVal as! AXValue
                 var pt = CGPoint.zero
                 var sz = CGSize.zero
-                AXValueGetValue(posVal as! AXValue, .cgPoint, &pt)
-                AXValueGetValue(sizeVal as! AXValue, .cgSize, &sz)
-                out.append(
-                    PromptButtonInfo(
-                        title: label,
-                        x: pt.x + sz.width / 2.0,
-                        y: pt.y + sz.height / 2.0,
-                        width: sz.width,
-                        height: sz.height
+                if AXValueGetValue(posAX, .cgPoint, &pt), AXValueGetValue(sizeAX, .cgSize, &sz) {
+                    out.append(
+                        PromptButtonInfo(
+                            title: label,
+                            x: pt.x + sz.width / 2.0,
+                            y: pt.y + sz.height / 2.0,
+                            width: sz.width,
+                            height: sz.height
+                        )
                     )
-                )
+                }
             }
         }
 
@@ -179,7 +198,8 @@ enum AccessibilityInspector {
            let children = childrenRef as? [AXUIElement]
         {
             for child in children {
-                walkAX(element: child, depth: depth + 1, maxDepth: maxDepth, out: &out)
+                if visited >= maxVisitedNodes { break }
+                walkAX(element: child, depth: depth + 1, maxDepth: maxDepth, visited: &visited, out: &out)
             }
         }
     }
