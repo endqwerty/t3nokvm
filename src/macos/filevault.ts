@@ -5,6 +5,7 @@ import { TargetExecutor } from "../transport/target.js";
 
 export interface FileVaultStatus {
   enabled: boolean;
+  supportsAuthRestart: boolean;
   prebootSshSupported: boolean;
   macosMajorVersion: number | null;
   architecture: string;
@@ -14,10 +15,11 @@ export interface FileVaultStatus {
 export async function getFileVaultStatus(exec: TargetExecutor): Promise<FileVaultStatus> {
   const res = await exec.execShell(
     [
-      "echo \"ARCH=$(uname -m)\"",
-      "echo \"VER=$(sw_vers -productVersion 2>/dev/null || echo unknown)\"",
-      "echo \"FV=$(fdesetup status 2>&1 || true)\"",
-      "echo \"PREBOOT_MAN=$(man -w apple_ssh_and_filevault 2>/dev/null || true)\"",
+      'echo "ARCH=$(uname -m)"',
+      'echo "VER=$(sw_vers -productVersion 2>/dev/null || echo unknown)"',
+      'echo "FV=$(fdesetup status 2>&1 || true)"',
+      'if fdesetup supportsauthrestart 2>/dev/null | grep -qi "true"; then echo "AUTH_RESTART=true"; else echo "AUTH_RESTART=false"; fi',
+      'echo "PREBOOT_MAN=$(man -w apple_ssh_and_filevault 2>/dev/null || true)"',
     ].join("; "),
   );
 
@@ -36,6 +38,7 @@ export async function getFileVaultStatus(exec: TargetExecutor): Promise<FileVaul
   const arch = lines["ARCH"] ?? "unknown";
   const rawStatus = lines["FV"] ?? "";
   const enabled = /FileVault is On/i.test(rawStatus);
+  const supportsAuthRestart = lines["AUTH_RESTART"] === "true";
   // Apple introduced native pre-boot SSH FileVault unlock on Apple Silicon in macOS 26 (Tahoe)
   const prebootSshSupported =
     arch === "arm64" &&
@@ -43,6 +46,7 @@ export async function getFileVaultStatus(exec: TargetExecutor): Promise<FileVaul
 
   return {
     enabled,
+    supportsAuthRestart,
     prebootSshSupported,
     macosMajorVersion: Number.isNaN(major) ? null : major,
     architecture: arch,
@@ -59,6 +63,15 @@ export async function triggerAuthenticatedReboot(
   exec: TargetExecutor,
   delayMinutes = 0,
 ): Promise<{ ok: boolean; output: string }> {
+  const fvStatus = await getFileVaultStatus(exec);
+  if (fvStatus.enabled && !fvStatus.supportsAuthRestart) {
+    return {
+      ok: false,
+      output:
+        "fdesetup supportsauthrestart returned false on this Mac. Refusing to issue authrestart to avoid stranding the host at FileVault pre-boot.",
+    };
+  }
+
   const target = exec.target;
   const username = target.rfbUsername ?? target.sshUser ?? process.env["USER"];
   if (!username) {
@@ -158,7 +171,8 @@ export async function unlockPrebootFileVaultOverSsh(
     "import os, pty, select, subprocess, sys, time",
     "pw = sys.stdin.read()",
     "master, slave = pty.openpty()",
-    "cmd = ['ssh', '-tt', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'ConnectTimeout=10', '-p', sys.argv[1], sys.argv[2]]",
+    "strict_opt = 'StrictHostKeyChecking=yes' if sys.argv[3] == 'strict' else 'StrictHostKeyChecking=accept-new'",
+    "cmd = ['ssh', '-tt', '-o', strict_opt, '-o', 'ConnectTimeout=10', '-p', sys.argv[1], sys.argv[2]]",
     "proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, close_fds=True)",
     "os.close(slave)",
     "buf = b''",
@@ -190,14 +204,14 @@ export async function unlockPrebootFileVaultOverSsh(
   const pythonBin = process.platform === "win32" ? "python" : "python3";
   const unlock = await runCommand(
     pythonBin,
-    ["-c", pyScript, String(target.sshPort), dest],
+    ["-c", pyScript, String(target.sshPort), dest, target.sshHostKeyStrict ? "strict" : "accept-new"],
     { stdin: password, timeoutMs: 30000 },
   );
 
   if (unlock.exitCode === 0) {
     return {
       state: "unlocked",
-      message: `Pre-boot FileVault unlocked on ${target.host}. macOS is continuing normal boot.`,
+      message: `Pre-boot FileVault unlock accepted on ${target.host}. Poll SSH/RFB readiness until normal macOS finishes booting.`,
     };
   }
 

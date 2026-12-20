@@ -27,6 +27,13 @@ export interface RfbFrame {
   securityTypeUsed: number;
 }
 
+export interface RfbUpdateEvent {
+  width: number;
+  height: number;
+  resized: boolean;
+  rectCount: number;
+}
+
 const SEC_NONE = 1;
 const SEC_VNC_AUTH = 2;
 const SEC_APPLE_DH = 30;
@@ -135,6 +142,11 @@ export class RfbClient {
   private framebuffer: Buffer = Buffer.alloc(0);
   private ignoreClipboard = true;
   private clipboardMessagesIgnored = 0;
+  private heldKeysyms = new Set<number>();
+  private lastPointerX = 0;
+  private lastPointerY = 0;
+  private lastPointerMask = 0;
+  private closed = false;
 
   async connect(options: RfbConnectOptions): Promise<void> {
     const timeoutMs = options.timeoutMs ?? 15000;
@@ -292,18 +304,37 @@ export class RfbClient {
     };
   }
 
-  async captureFrame(timeoutMs = 15000): Promise<RfbFrame> {
+  isConnected(): boolean {
+    return !this.closed && this.socket !== null && !this.socket.destroyed;
+  }
+
+  async requestUpdate(incremental: boolean): Promise<void> {
     this.ensureConnected();
-    // Request full non-incremental framebuffer update
     const req = Buffer.alloc(10);
     req[0] = 3; // FramebufferUpdateRequest
-    req[1] = 0; // incremental = 0
+    req[1] = incremental ? 1 : 0;
     req.writeUInt16BE(0, 2);
     req.writeUInt16BE(0, 4);
     req.writeUInt16BE(this.width, 6);
     req.writeUInt16BE(this.height, 8);
     await this.writeAll(req);
+  }
 
+  snapshot(): RfbFrame {
+    const rgbaCopy = Buffer.from(this.framebuffer);
+    const png = encodeRgbaToPng(rgbaCopy, this.width, this.height);
+    return {
+      width: this.width,
+      height: this.height,
+      rgba: rgbaCopy,
+      png,
+      desktopName: this.desktopName,
+      securityTypeUsed: this.securityTypeUsed,
+    };
+  }
+
+  async readNextUpdate(timeoutMs = 15000): Promise<RfbUpdateEvent> {
+    this.ensureConnected();
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       const remaining = Math.max(500, deadline - Date.now());
@@ -346,20 +377,11 @@ export class RfbClient {
           }
         }
 
-        if (resized) {
-          // Re-request full frame at new resolution
-          return this.captureFrame(Math.max(1000, deadline - Date.now()));
-        }
-
-        const rgbaCopy = Buffer.from(this.framebuffer);
-        const png = encodeRgbaToPng(rgbaCopy, this.width, this.height);
         return {
           width: this.width,
           height: this.height,
-          rgba: rgbaCopy,
-          png,
-          desktopName: this.desktopName,
-          securityTypeUsed: this.securityTypeUsed,
+          resized,
+          rectCount: numRects,
         };
       } else if (msgType === 1) {
         // SetColourMapEntries
@@ -382,6 +404,16 @@ export class RfbClient {
     }
 
     throw new Error("Timed out waiting for RFB FramebufferUpdate");
+  }
+
+  async captureFrame(timeoutMs = 15000): Promise<RfbFrame> {
+    await this.requestUpdate(false);
+    const update = await this.readNextUpdate(timeoutMs);
+    if (update.resized) {
+      await this.requestUpdate(false);
+      await this.readNextUpdate(timeoutMs);
+    }
+    return this.snapshot();
   }
 
   private blitRaw(pixels: Buffer, x: number, y: number, w: number, h: number): void {
@@ -448,9 +480,12 @@ export class RfbClient {
     this.ensureConnected();
     const clampedX = Math.max(0, Math.min(65535, Math.round(x)));
     const clampedY = Math.max(0, Math.min(65535, Math.round(y)));
+    this.lastPointerX = clampedX;
+    this.lastPointerY = clampedY;
+    this.lastPointerMask = buttonMask & 0xff;
     const buf = Buffer.alloc(6);
     buf[0] = 5; // PointerEvent
-    buf[1] = buttonMask & 0xff;
+    buf[1] = this.lastPointerMask;
     buf.writeUInt16BE(clampedX, 2);
     buf.writeUInt16BE(clampedY, 4);
     await this.writeAll(buf);
@@ -492,12 +527,44 @@ export class RfbClient {
 
   async sendKeyEvent(keysym: number, down: boolean): Promise<void> {
     this.ensureConnected();
+    const ks = keysym >>> 0;
+    if (down) this.heldKeysyms.add(ks);
+    else this.heldKeysyms.delete(ks);
     const buf = Buffer.alloc(8);
     buf[0] = 4; // KeyEvent
     buf[1] = down ? 1 : 0;
     buf.writeUInt16BE(0, 2);
-    buf.writeUInt32BE(keysym >>> 0, 4);
+    buf.writeUInt32BE(ks, 4);
     await this.writeAll(buf);
+  }
+
+  /** Releases every currently held mouse button and keysym so disconnect/blur never leaves stuck modifiers. */
+  async releaseAllInputs(): Promise<void> {
+    if (!this.isConnected()) {
+      this.heldKeysyms.clear();
+      this.lastPointerMask = 0;
+      return;
+    }
+    if (this.lastPointerMask !== 0) {
+      try {
+        await this.sendPointerEvent(this.lastPointerX, this.lastPointerY, 0);
+      } catch {
+        this.lastPointerMask = 0;
+      }
+    }
+    const keys = [...this.heldKeysyms];
+    this.heldKeysyms.clear();
+    for (const ks of keys) {
+      try {
+        const buf = Buffer.alloc(8);
+        buf[0] = 4;
+        buf[1] = 0;
+        buf.writeUInt32BE(ks, 4);
+        await this.writeAll(buf);
+      } catch {
+        // Ignore teardown write failures
+      }
+    }
   }
 
   async pressShortcut(shortcut: string): Promise<void> {
@@ -523,6 +590,9 @@ export class RfbClient {
   }
 
   close(): void {
+    this.closed = true;
+    this.heldKeysyms.clear();
+    this.lastPointerMask = 0;
     if (this.socket) {
       this.socket.destroy();
       this.socket = null;

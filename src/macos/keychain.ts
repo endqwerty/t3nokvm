@@ -53,7 +53,33 @@ export async function unlockKeychain(
     `macOS login keychain password for ${exec.target.id}`,
   );
   const kc = exec.target.keychainPath;
+  const helperPath = exec.target.macosHelperPath ?? "/usr/local/bin/t3nokvm-macos";
 
+  // Prefer native Swift helper (`SecKeychainUnlock` reading password directly from stdin,
+  // zero exposure in process argv / `ps`).
+  const nativeRes = await exec.execShell(
+    `if [ -x ${shellQuote(helperPath)} ]; then ${shellQuote(helperPath)} keychain-unlock --path ${shellQuote(kc)}; else exit 127; fi`,
+    { stdin: password + "\n", timeoutMs: 12000 },
+  );
+  if (nativeRes.exitCode === 0 && nativeRes.stdout.trim().startsWith("{")) {
+    try {
+      const parsed = JSON.parse(nativeRes.stdout.trim()) as {
+        unlocked: boolean;
+        message: string;
+      };
+      return parsed;
+    } catch {
+      return { unlocked: true, message: `Keychain ${kc} unlocked via native Swift helper.` };
+    }
+  }
+  if (nativeRes.exitCode !== 127) {
+    return {
+      unlocked: false,
+      message: `Native keychain-unlock failed: ${(nativeRes.stdout + " " + nativeRes.stderr).trim()}`,
+    };
+  }
+
+  // Fallback when t3nokvm-macos is not installed on target Mac
   const py = [
     "import os, subprocess, sys",
     "pw = sys.stdin.read().rstrip('\\r\\n')",

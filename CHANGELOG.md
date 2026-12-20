@@ -2,6 +2,16 @@
 
 All notable changes to `t3nokvm` will be documented in this file.
 
+## [0.2.0] - 2026-12-20
+
+### Added
+- **Persistent Incremental RFB Streaming (`src/runtime/target-session.ts`)**: keeps one SSH tunnel and one RFB session alive per target with incremental `FramebufferUpdate` decoding, SSE streaming in `t3nokvm ui`, and automatic `releaseAllInputs()` on blur, disconnect, or Kill Switch.
+- **Independent Owner Authentication (`src/security/owner-session.ts`)**: ephemeral 48-hex-char owner bearer token and `HttpOnly; SameSite=Strict` cookie required for all Web KVM UI and `/api/*` endpoints.
+- **Full Interactive Browser KVM (`src/ui/server.ts`)**: real-time SSE stream, mouse drag/right-click/wheel, direct keyboard capture, explicit isolated clipboard push/pull, Wake-on-LAN button, and instant Kill Switch stream termination.
+- **Native Swift Zero-Argv Keychain & Self-Healing Aqua Watchdog**: `t3nokvm-macos keychain-unlock` (`SecKeychainUnlock` via stdin), `t3nokvm-macos watchdog` (2s isolated `pboard` probe + auto-recovery + optional `CGVirtualDisplay`), and reversible `scripts/install-watchdog.sh` / `uninstall-watchdog.sh`.
+- **Hardware-Free Power & Wake Recovery**: pure Node.js Wake-on-LAN (`src/power/wol.ts`), native macOS power/freeze resilience (`src/macos/power.ts`), and optional smart-plug adapters with cooldown interlock (`src/power/provider.ts`: Shelly Gen2, Tasmota, Home Assistant, Generic HTTP).
+- **4 new MCP tools (18 total)**: `mac_clipboard`, `mac_wake_on_lan`, `mac_power_status`, and `mac_power_cycle`, plus `fdesetup supportsauthrestart` gating and strict SSH host-key option for FileVault unlock.
+
 ## [0.1.0] - 2026-12-19
 
 ### Added

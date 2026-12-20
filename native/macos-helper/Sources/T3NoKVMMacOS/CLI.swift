@@ -18,7 +18,7 @@ struct T3NoKVMMacOSMain {
     static func main() async {
         let args = Array(CommandLine.arguments.dropFirst())
         guard let cmd = args.first else {
-            fputs("Usage: t3nokvm-macos <screenshot|inspect-prompts|click|move|scroll|type|key|virtual-display|corehid-check>\n", stderr)
+            fputs("Usage: t3nokvm-macos <screenshot|inspect-prompts|click|move|scroll|type|key|virtual-display|watchdog|keychain-status|keychain-unlock|corehid-check>\n", stderr)
             exit(1)
         }
 
@@ -73,6 +73,30 @@ struct T3NoKVMMacOSMain {
                 let height = Int(flagValue(args, "--height") ?? "1080") ?? 1080
                 let hiDpi = args.contains("--hidpi")
                 try VirtualDisplayHost.run(width: width, height: height, hiDpi: hiDpi)
+
+            case "watchdog":
+                let interval = Double(flagValue(args, "--interval") ?? "2") ?? 2.0
+                let enableVd = args.contains("--virtual-display")
+                let width = Int(flagValue(args, "--width") ?? "1920") ?? 1920
+                let height = Int(flagValue(args, "--height") ?? "1080") ?? 1080
+                let hiDpi = args.contains("--hidpi")
+                AquaWatchdog.run(
+                    intervalSeconds: interval,
+                    enableVirtualDisplay: enableVd,
+                    displayWidth: width,
+                    displayHeight: height,
+                    hiDpi: hiDpi
+                )
+
+            case "keychain-status":
+                let path = flagValue(args, "--path") ?? "~/Library/Keychains/login.keychain-db"
+                emitJSON(KeychainService.status(path: path))
+
+            case "keychain-unlock":
+                let path = flagValue(args, "--path") ?? "~/Library/Keychains/login.keychain-db"
+                let res = KeychainService.unlockFromStdin(path: path)
+                emitJSON(res)
+                if !res.unlocked { exit(1) }
 
             case "corehid-check":
                 emitJSON(CoreHIDProbe.check())

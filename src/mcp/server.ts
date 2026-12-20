@@ -19,6 +19,7 @@ import {
   performScroll,
   performTypeText,
 } from "../macos/backends.js";
+import { pullMacClipboard, pushMacClipboard } from "../macos/clipboard.js";
 import {
   getFileVaultStatus,
   triggerAuthenticatedReboot,
@@ -30,7 +31,13 @@ import {
   hardenHeadlessKeychain,
   unlockKeychain,
 } from "../macos/keychain.js";
+import {
+  configureMacPowerResilience,
+  inspectMacPowerCapabilities,
+} from "../macos/power.js";
 import { inspectActivePrompts } from "../macos/prompts.js";
+import { executePowerCycle } from "../power/provider.js";
+import { sendWakeOnLan } from "../power/wol.js";
 import { AuditLogger } from "../security/audit.js";
 import { PolicyEngine, type Capability } from "../security/policy.js";
 import { TargetExecutor } from "../transport/target.js";
@@ -47,7 +54,7 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
 
   const server = new McpServer({
     name: "t3nokvm",
-    version: "0.1.0",
+    version: "0.2.0",
   });
 
   function guard(
@@ -539,6 +546,110 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
           },
         ],
       };
+    },
+  );
+
+  // 15. mac_clipboard (explicit timeout-isolated push/pull, never auto-synced)
+  server.tool(
+    "mac_clipboard",
+    "Explicitly pull or push Mac clipboard text with a strict 2-second deadline, decoupled from RFB video/input so a hung pboard never stalls control.",
+    {
+      target: z.string().optional(),
+      action: z.enum(["pull", "push"]),
+      text: z.string().optional().describe("Text to copy to Mac clipboard when action='push'"),
+    },
+    async ({ target, action, text }) => {
+      const { exec } = guard("clipboard", `mac_clipboard_${action}`, target, {
+        action,
+        length: text?.length,
+      });
+      if (action === "pull") {
+        const res = await pullMacClipboard(exec);
+        return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+      }
+      const res = await pushMacClipboard(exec, text ?? "");
+      return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+    },
+  );
+
+  // 16. mac_wake_on_lan
+  server.tool(
+    "mac_wake_on_lan",
+    "Send Wake-on-LAN UDP magic packets to wake a sleeping Mac on the local subnet without external hardware.",
+    {
+      target: z.string().optional(),
+      macAddress: z.string().optional().describe("Override Ethernet MAC address (defaults to target.macAddress)"),
+      broadcastAddress: z.string().optional(),
+    },
+    async ({ target, macAddress, broadcastAddress }) => {
+      const { exec } = guard("service-recovery", "mac_wake_on_lan", target, {
+        broadcastAddress,
+      });
+      const mac = macAddress ?? exec.target.macAddress;
+      if (!mac) {
+        throw new Error(
+          `No MAC address provided or configured for target "${exec.target.id}". Run mac_power_status to discover en0 MAC.`,
+        );
+      }
+      const res = await sendWakeOnLan({
+        macAddress: mac,
+        broadcastAddress: broadcastAddress ?? exec.target.wolBroadcastAddress,
+      });
+      return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+    },
+  );
+
+  // 17. mac_power_status
+  server.tool(
+    "mac_power_status",
+    "Inspect or configure native macOS power/freeze recovery (pmset autorestart, Wake-on-LAN womp, systemsetup restartfreeze, Ethernet MAC, and Apple Lights Out Management hardware eligibility).",
+    {
+      target: z.string().optional(),
+      enableAutoRestart: z.boolean().optional(),
+      enableWakeOnLan: z.boolean().optional(),
+      enableRestartOnFreeze: z.boolean().optional(),
+    },
+    async ({ target, enableAutoRestart, enableWakeOnLan, enableRestartOnFreeze }) => {
+      const mutating = Boolean(enableAutoRestart || enableWakeOnLan || enableRestartOnFreeze);
+      const { exec } = guard(
+        mutating ? "service-recovery" : "observe",
+        "mac_power_status",
+        target,
+        { enableAutoRestart, enableWakeOnLan, enableRestartOnFreeze },
+      );
+      const applied = mutating
+        ? await configureMacPowerResilience(exec, {
+            enableAutoRestart,
+            enableWakeOnLan,
+            enableRestartOnFreeze,
+          })
+        : null;
+      const capabilities = await inspectMacPowerCapabilities(exec);
+      return {
+        content: [{ type: "text", text: JSON.stringify({ capabilities, applied }, null, 2) }],
+      };
+    },
+  );
+
+  // 18. mac_power_cycle (optional smart plug adapter with cooldown interlock)
+  server.tool(
+    "mac_power_cycle",
+    "Trigger an optional owner-configured smart plug (Shelly Gen2, Tasmota, Home Assistant, Generic HTTP) to hard power-cycle a frozen AC-powered desktop Mac (Mac mini/Studio/Pro) with a device-side auto-restore timer and 120s cooldown.",
+    {
+      target: z.string().optional(),
+      offSeconds: z.number().int().min(3).max(30).optional(),
+    },
+    async ({ target, offSeconds }) => {
+      const { exec } = guard("power-cycle", "mac_power_cycle", target, { offSeconds });
+      if (!exec.target.powerPlug) {
+        throw new Error(
+          `No powerPlug configured for target "${exec.target.id}". Configure targets.${exec.target.id}.powerPlug in ~/.config/t3nokvm/config.json.`,
+        );
+      }
+      const res = await executePowerCycle(exec.target.id, exec.target.powerPlug, {
+        offSeconds,
+      });
+      return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
     },
   );
 

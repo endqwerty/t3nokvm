@@ -116,12 +116,17 @@ npm test
 | `mac_filevault_unlock` | Status, macOS 26+ Apple Silicon pre-boot SSH unlock, or `fdesetup authrestart` |
 | `mac_recover_services` | Restart hung `pboard` / `screensharingd`, set `RestoreMachineState=NO`, start `caffeinate` |
 | `mac_virtual_display` | Manage persistent headless `CGVirtualDisplay` (replaces HDMI dummy plugs) |
+| `mac_clipboard` | Explicit, 2-second timeout-isolated clipboard push/pull (never stalls RFB) |
+| `mac_wake_on_lan` | Send UDP Wake-on-LAN magic packets to wake a sleeping Mac |
+| `mac_power_status` | Inspect/configure `pmset autorestart`, `womp`, `restartfreeze`, and Apple LOM eligibility |
+| `mac_power_cycle` | Optional smart-plug hard power cycle (Shelly Gen2, Tasmota, Home Assistant) with 120s cooldown |
 | `mac_verify_prompts` | Run the empirical verification harness and write Markdown + JSON evidence reports |
 
 ---
 
 ## Documentation & Honest Limitations
 
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md): Persistent incremental RFB streaming, Aqua `launchd` watchdog, owner auth boundary, power/WoL/LOM/DFU recovery, and physics boundary.
 - [`docs/RESEARCH.md`](docs/RESEARCH.md): Full synthesis of Theo's X thread, replies, quote posts, and macOS internals.
 - [`docs/PROMPT_MATRIX.md`](docs/PROMPT_MATRIX.md): Empirical prompt compatibility matrix across `cgevent`, `rfb`, `driverkit`, and physical KVMs, plus **explicit hardware-only limitations** (cold-boot FileVault on macOS < 26, Recovery/DFU USB flashing, kernel-panic hard power cycling, one-time physical owner bootstrap, biometric Touch ID).
 - [`docs/T3_CODE_SETUP.md`](docs/T3_CODE_SETUP.md): Step-by-step T3 Code MCP integration guide.
