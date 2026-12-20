@@ -1,4 +1,5 @@
 #include <ApplicationServices/ApplicationServices.h>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -122,6 +123,34 @@ static void send_key_usage(vhid_service::client& client, uint16_t usage, bool sh
   std::this_thread::sleep_for(std::chrono::milliseconds(20));
 }
 
+static bool parse_finite_double(const std::string& raw, double& out) {
+  try {
+    size_t consumed = 0;
+    double value = std::stod(raw, &consumed);
+    if (consumed != raw.size() || !std::isfinite(value)) {
+      return false;
+    }
+    out = value;
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
+static bool parse_int_strict(const std::string& raw, int& out) {
+  try {
+    size_t consumed = 0;
+    int value = std::stoi(raw, &consumed);
+    if (consumed != raw.size()) {
+      return false;
+    }
+    out = value;
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
 int main(int argc, char** argv) {
   if (argc < 2) {
     std::cerr << "Usage: sudo t3nokvm-vhid <move|click|type|key> [options]\n";
@@ -137,12 +166,41 @@ int main(int argc, char** argv) {
 
   for (int i = 2; i < argc; ++i) {
     std::string arg = argv[i];
-    if (arg == "--x" && i + 1 < argc) target_x = std::stod(argv[++i]);
-    else if (arg == "--y" && i + 1 < argc) target_y = std::stod(argv[++i]);
-    else if (arg == "--button" && i + 1 < argc) button = argv[++i];
-    else if (arg == "--count" && i + 1 < argc) count = std::stoi(argv[++i]);
-    else if (arg == "--enter") press_enter = true;
-    else if (cmd == "key" && shortcut.empty()) shortcut = arg;
+    if (arg == "--x") {
+      if (i + 1 >= argc || !parse_finite_double(argv[++i], target_x)) {
+        std::cerr << "Invalid --x value (finite number required)\n";
+        return 1;
+      }
+    } else if (arg == "--y") {
+      if (i + 1 >= argc || !parse_finite_double(argv[++i], target_y)) {
+        std::cerr << "Invalid --y value (finite number required)\n";
+        return 1;
+      }
+    } else if (arg == "--button") {
+      if (i + 1 >= argc) {
+        std::cerr << "Missing --button value\n";
+        return 1;
+      }
+      button = argv[++i];
+      if (button != "left" && button != "right" && button != "middle") {
+        std::cerr << "Invalid --button value (expected left, right, or middle)\n";
+        return 1;
+      }
+    } else if (arg == "--count") {
+      int parsed = 0;
+      if (i + 1 >= argc || !parse_int_strict(argv[++i], parsed) || parsed < 1 || parsed > 10) {
+        std::cerr << "Invalid --count value (expected integer 1-10)\n";
+        return 1;
+      }
+      count = parsed;
+    } else if (arg == "--enter") {
+      press_enter = true;
+    } else if (cmd == "key" && shortcut.empty()) {
+      shortcut = arg;
+    } else {
+      std::cerr << "Unknown or unexpected argument: " << arg << "\n";
+      return 1;
+    }
   }
 
   pqrs::dispatcher::extra::initialize_shared_dispatcher(
@@ -212,9 +270,21 @@ int main(int argc, char** argv) {
       std::this_thread::sleep_for(std::chrono::milliseconds(45));
     }
   } else if (cmd == "type") {
-    std::ostringstream ss;
-    ss << std::cin.rdbuf();
-    std::string text = ss.str();
+    constexpr size_t kMaxStdinBytes = 4096;
+    std::string text;
+    char buffer[256];
+    while (std::cin) {
+      std::cin.read(buffer, sizeof(buffer));
+      std::streamsize got = std::cin.gcount();
+      if (got <= 0) {
+        break;
+      }
+      if (text.size() + static_cast<size_t>(got) > kMaxStdinBytes) {
+        std::cerr << "Input exceeds " << kMaxStdinBytes << " bytes limit\n";
+        return 1;
+      }
+      text.append(buffer, static_cast<size_t>(got));
+    }
     for (char c : text) {
       if (auto ks = ascii_to_hid_usage(c)) {
         send_key_usage(*client, ks->usage, ks->shift);

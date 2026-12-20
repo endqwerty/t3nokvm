@@ -6,7 +6,34 @@ import Foundation
 /// Keeps the virtual monitor alive until SIGTERM/SIGINT so headless Macs stay attached
 /// without an HDMI dummy plug and do not collapse displays on Screen Sharing disconnect.
 enum VirtualDisplayHost {
+    private static let minDimension = 1
+    private static let maxDimension = 16384
+
     static func createRetainedDisplay(width: Int, height: Int, hiDpi: Bool) throws -> NSObject {
+        guard (minDimension...maxDimension).contains(width),
+              (minDimension...maxDimension).contains(height)
+        else {
+            throw NSError(
+                domain: "t3nokvm.virtualdisplay",
+                code: 4,
+                userInfo: [NSLocalizedDescriptionKey: "Virtual display width and height must be between \(minDimension) and \(maxDimension)."]
+            )
+        }
+
+        let scale = hiDpi ? 2 : 1
+        let (pixelWidth, widthOverflow) = width.multipliedReportingOverflow(by: scale)
+        let (pixelHeight, heightOverflow) = height.multipliedReportingOverflow(by: scale)
+        guard !widthOverflow, !heightOverflow,
+              pixelWidth > 0, pixelHeight > 0,
+              pixelWidth <= Int(UInt32.max), pixelHeight <= Int(UInt32.max)
+        else {
+            throw NSError(
+                domain: "t3nokvm.virtualdisplay",
+                code: 5,
+                userInfo: [NSLocalizedDescriptionKey: "Virtual display pixel dimensions overflow supported range."]
+            )
+        }
+
         guard
             let descriptorClass = NSClassFromString("CGVirtualDisplayDescriptor") as? NSObject.Type,
             let settingsClass = NSClassFromString("CGVirtualDisplaySettings") as? NSObject.Type,
@@ -22,8 +49,8 @@ enum VirtualDisplayHost {
 
         let descriptor = descriptorClass.init()
         descriptor.setValue("T3NoKVM Virtual Display", forKey: "name")
-        descriptor.setValue(UInt32(width * (hiDpi ? 2 : 1)), forKey: "maxPixelsWide")
-        descriptor.setValue(UInt32(height * (hiDpi ? 2 : 1)), forKey: "maxPixelsHigh")
+        descriptor.setValue(UInt32(pixelWidth), forKey: "maxPixelsWide")
+        descriptor.setValue(UInt32(pixelHeight), forKey: "maxPixelsHigh")
         descriptor.setValue(NSValue(size: NSSize(width: 527, height: 296)), forKey: "sizeInMillimeters")
         descriptor.setValue(UInt32(0x1337), forKey: "productID")
         descriptor.setValue(UInt32(0x4E4B), forKey: "vendorID")
