@@ -7,6 +7,7 @@ set -euo pipefail
 
 HELPER="${1:-/usr/local/bin/t3nokvm-macos}"
 WITH_VD="${WITH_VIRTUAL_DISPLAY:-false}"
+WITH_WIFI_HEAL="${WITH_WIFI_HEAL:-false}"
 UID_NUM="$(id -u)"
 PLIST="$HOME/Library/LaunchAgents/com.t3nokvm.watchdog.plist"
 
@@ -27,6 +28,13 @@ if [ "$WITH_VD" = "true" ]; then
     <string>--hidpi</string>"
 fi
 
+WIFI_ARGS=""
+if [ "$WITH_WIFI_HEAL" = "true" ]; then
+  WIFI_ARGS="    <string>--wifi-heal</string>
+    <string>--wifi-fail-threshold</string>
+    <string>15</string>"
+fi
+
 cat > "$PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -41,6 +49,7 @@ cat > "$PLIST" <<EOF
     <string>--interval</string>
     <string>2</string>
 ${VD_ARGS}
+${WIFI_ARGS}
   </array>
   <key>RunAtLoad</key>
   <true/>
