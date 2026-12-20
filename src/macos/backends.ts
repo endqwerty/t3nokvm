@@ -1,8 +1,8 @@
 import type { BackendType } from "../config/schema.js";
 import { resolveSecret } from "../security/secrets.js";
 import { shellQuote, type TargetExecutor } from "../transport/target.js";
-import { inspectMacHealth } from "./health.js";
-import { inspectActivePrompts } from "./prompts.js";
+import { inspectMacHealth, type MacHealthReport } from "./health.js";
+import { inspectFocus, type FocusInspectionResult } from "./prompts.js";
 
 export type CoordinateSpace = "logical" | "framebuffer";
 
@@ -211,9 +211,19 @@ export async function performClick(
 
 export async function performMove(
   exec: TargetExecutor,
-  opts: { x: number; y: number; backend?: BackendType; coordinateSpace?: CoordinateSpace },
+  opts: {
+    x: number;
+    y: number;
+    backend?: BackendType;
+    coordinateSpace?: CoordinateSpace;
+    isProtectedContext?: boolean;
+  },
 ): Promise<InputResult> {
-  const backend = await resolveEffectiveBackend(exec, opts.backend ?? "auto", false);
+  const backend = await resolveEffectiveBackend(
+    exec,
+    opts.backend ?? "auto",
+    opts.isProtectedContext ?? false,
+  );
   const coordSpace = opts.coordinateSpace ?? "logical";
   if (backend === "rfb") {
     let targetX = opts.x;
@@ -262,9 +272,20 @@ export async function performMove(
 
 export async function performScroll(
   exec: TargetExecutor,
-  opts: { x: number; y: number; deltaY: number; backend?: BackendType; coordinateSpace?: CoordinateSpace },
+  opts: {
+    x: number;
+    y: number;
+    deltaY: number;
+    backend?: BackendType;
+    coordinateSpace?: CoordinateSpace;
+    isProtectedContext?: boolean;
+  },
 ): Promise<InputResult> {
-  const backend = await resolveEffectiveBackend(exec, opts.backend ?? "auto", false);
+  const backend = await resolveEffectiveBackend(
+    exec,
+    opts.backend ?? "auto",
+    opts.isProtectedContext ?? false,
+  );
   const coordSpace = opts.coordinateSpace ?? "logical";
   if (backend === "rfb") {
     await exec.withRfb(async (client) => {
@@ -418,30 +439,23 @@ export async function performBrokeredUnlock(
     wakeDisplay?: boolean;
     backend?: BackendType;
     /**
-     * Safety guard (default true): refuses to type the brokered password unless macOS
-     * is actually locked (`CGSSessionScreenIsLocked == true`) or a protected auth sheet
-     * (`SecurityAgent` / `CoreAuthUI` / `loginwindow`) is active, preventing accidental
-     * password entry into chat apps, editors, or terminals.
+     * Retained for API compatibility; protected-target verification is always enforced.
      */
     requireProtectedTarget?: boolean;
+    /** Optional test seams for deterministic health & focus verification. */
+    inspectHealthFn?: (exec: TargetExecutor) => Promise<Pick<MacHealthReport, "screenLocked">>;
+    inspectFocusFn?: (exec: TargetExecutor) => Promise<FocusInspectionResult>;
   } = {},
 ): Promise<InputResult> {
-  if (opts.requireProtectedTarget ?? true) {
-    const [health, prompts] = await Promise.all([
-      inspectMacHealth(exec),
-      inspectActivePrompts(exec).catch(() => ({ hasProtectedPrompt: false, prompts: [] })),
-    ]);
-    const hasAuthTarget =
-      health.screenLocked === true ||
-      prompts.prompts.some(
-        (p) =>
-          p.kind === "security-agent" ||
-          p.kind === "keychain" ||
-          p.kind === "loginwindow",
-      );
-    if (!hasAuthTarget) {
+  const health = await (opts.inspectHealthFn ?? inspectMacHealth)(exec);
+  if (health.screenLocked !== true) {
+    const focus = await (opts.inspectFocusFn ?? inspectFocus)(exec);
+    if (!focus.available || !focus.ownedByProtectedAuth || !focus.isSecureTextField) {
       throw new Error(
-        "Safety guard blocked mac_unlock_session: screen is unlocked and no SecurityAgent, Keychain, or LoginWindow password prompt is active. Refusing to type brokered password into an arbitrary focused window.",
+        `Safety guard blocked mac_unlock_session: screen is not locked and AX focus verification did not confirm a focused secure text field owned by a protected macOS auth process ` +
+          `(available=${focus.available}, frontmostApp=${focus.frontmostApp || "unknown"}, focusedRole=${focus.focusedRole || "unknown"}, ` +
+          `isSecureTextField=${focus.isSecureTextField}, ownedByProtectedAuth=${focus.ownedByProtectedAuth}` +
+          `${focus.error ? `, error=${focus.error}` : ""}). Refusing to type brokered password into an unverified window.`,
       );
     }
   }

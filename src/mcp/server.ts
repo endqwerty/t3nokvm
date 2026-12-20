@@ -6,6 +6,9 @@ import {
   getAuditLogPath,
   getKillSwitchPath,
   getLeasesPath,
+  getOwnerKeyPath,
+  getOwnerPublicKeyPath,
+  getSystemKillSwitchPath,
   loadConfig,
   resolveTarget,
 } from "../config/store.js";
@@ -35,17 +38,23 @@ import {
   configureMacPowerResilience,
   inspectMacPowerCapabilities,
 } from "../macos/power.js";
-import { inspectActivePrompts } from "../macos/prompts.js";
+import {
+  detectProtectedPrompts,
+  inspectActivePrompts,
+  type PromptInspectionResult,
+} from "../macos/prompts.js";
 import { executePowerCycle } from "../power/provider.js";
 import { sendWakeOnLan } from "../power/wol.js";
 import { AuditLogger } from "../security/audit.js";
 import { PolicyEngine, type Capability } from "../security/policy.js";
+import { inspectTargetSecretWarnings } from "../security/secrets.js";
 import { TargetExecutor } from "../transport/target.js";
 import { runMacVerificationSuite } from "../verify/runner.js";
 
 export interface CreateServerOptions {
   config?: T3NoKVMConfig;
   actor?: string;
+  inspectPrompts?: (exec: TargetExecutor) => Promise<PromptInspectionResult>;
 }
 
 export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServer {
@@ -56,6 +65,19 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
     name: "t3nokvm",
     version: "0.2.0",
   });
+
+  function createPolicy(config: T3NoKVMConfig): PolicyEngine {
+    return new PolicyEngine(
+      config.policyMode,
+      getKillSwitchPath(config),
+      getLeasesPath(config),
+      {
+        systemKillSwitchFile: getSystemKillSwitchPath(config),
+        ownerKeyFile: getOwnerKeyPath(config),
+        ownerPublicKeyFile: getOwnerPublicKeyPath(config),
+      },
+    );
+  }
 
   function guard(
     capability: Capability,
@@ -70,11 +92,7 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
   } {
     const config = getConfig();
     const target = resolveTarget(config, targetId);
-    const policy = new PolicyEngine(
-      config.policyMode,
-      getKillSwitchPath(config),
-      getLeasesPath(config),
-    );
+    const policy = createPolicy(config);
     const audit = new AuditLogger(getAuditLogPath(config));
 
     const decision = policy.evaluate(capability, target.id);
@@ -104,6 +122,79 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
     return { config, exec: new TargetExecutor(target), audit, policy };
   }
 
+  /**
+   * Server-side fail-closed guard for ALL input tools (mac_click, mac_move, mac_scroll,
+   * mac_type, mac_key). Always inspects protected prompts strictly server-side; if a
+   * protected prompt is detected OR inspection fails/is unavailable, escalates to
+   * requiring an active "protected-prompt" lease.
+   */
+  async function guardInput(
+    action: string,
+    targetId: string | undefined,
+    metadata?: Record<string, unknown>,
+  ): Promise<{
+    config: T3NoKVMConfig;
+    exec: TargetExecutor;
+    audit: AuditLogger;
+    policy: PolicyEngine;
+    protectedActive: boolean;
+  }> {
+    const config = getConfig();
+    const target = resolveTarget(config, targetId);
+    const policy = createPolicy(config);
+    const audit = new AuditLogger(getAuditLogPath(config));
+    const exec = new TargetExecutor(target);
+
+    if (policy.isKilled() || config.policyMode === "observe") {
+      const earlyDecision = policy.evaluate("input", target.id);
+      audit.record({
+        actor,
+        target: target.id,
+        action,
+        capability: "input",
+        decision: "deny",
+        reason: earlyDecision.reason,
+        metadata,
+      });
+      throw new Error(`Policy denied "${action}": ${earlyDecision.reason}`);
+    }
+
+    const promptCheck = await detectProtectedPrompts(exec, options.inspectPrompts);
+    const cap: Capability = promptCheck.protectedActive ? "protected-prompt" : "input";
+    const fullMeta = {
+      ...metadata,
+      protectedContext: promptCheck.protectedActive,
+      promptInspectionAvailable: promptCheck.available,
+      promptFailClosed: promptCheck.failClosed,
+    };
+
+    const decision = policy.evaluate(cap, target.id);
+    if (!decision.allowed) {
+      audit.record({
+        actor,
+        target: target.id,
+        action,
+        capability: cap,
+        decision: "deny",
+        reason: `${decision.reason} [${promptCheck.reason}]`,
+        metadata: fullMeta,
+      });
+      throw new Error(`Policy denied "${action}": ${decision.reason}`);
+    }
+
+    audit.record({
+      actor,
+      target: target.id,
+      action,
+      capability: cap,
+      decision: "allow",
+      reason: `${decision.reason} [${promptCheck.reason}]`,
+      metadata: fullMeta,
+    });
+
+    return { config, exec, audit, policy, protectedActive: promptCheck.protectedActive };
+  }
+
   // 1. mac_status
   server.tool(
     "mac_status",
@@ -130,6 +221,8 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
                 policyMode: config.policyMode,
                 killSwitchActive: policy.isKilled(),
                 activeLeases: policy.listActiveLeases(),
+                leasesIntegrity: policy.verifyLeasesIntegrity(),
+                securityWarnings: inspectTargetSecretWarnings(exec.target),
                 health,
                 keychain,
                 filevault,
@@ -212,7 +305,7 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
   // 4. mac_click
   server.tool(
     "mac_click",
-    "Click at (x, y) on the macOS screen using RFB (screensharingd), DriverKit VirtualHID (Karabiner), or CGEvent. Automatically requires elevated owner authorization if a protected macOS prompt is active.",
+    "Click at (x, y) on the macOS screen using RFB (screensharingd), DriverKit VirtualHID (Karabiner), or CGEvent. Server-side fail-closed prompt inspection automatically requires a protected-prompt lease whenever a protected prompt is active or inspection is unavailable.",
     {
       target: z.string().optional(),
       x: z.number().describe("Horizontal pixel coordinate"),
@@ -224,29 +317,15 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
         .enum(["logical", "framebuffer"])
         .optional()
         .describe("Coordinate system: 'logical' (1x Quartz/AX points, auto-scaled for Retina RFB) or 'framebuffer' (raw PNG pixels)"),
-      isProtectedPrompt: z
-        .boolean()
-        .optional()
-        .describe("Set true when clicking a macOS TCC, Keychain, SecurityAgent, or System Settings security prompt"),
     },
-    async ({ target, x, y, button, clickCount, backend, coordinateSpace, isProtectedPrompt }) => {
-      const config = getConfig();
-      const targetCfg = resolveTarget(config, target);
-      const probeExec = new TargetExecutor(targetCfg);
-      const detected = isProtectedPrompt
-        ? true
-        : (await inspectActivePrompts(probeExec).catch(() => ({ hasProtectedPrompt: false })))
-            .hasProtectedPrompt;
-
-      const cap: Capability = detected ? "protected-prompt" : "input";
-      const { exec } = guard(cap, "mac_click", target, {
+    async ({ target, x, y, button, clickCount, backend, coordinateSpace }) => {
+      const { exec, protectedActive } = await guardInput("mac_click", target, {
         x,
         y,
         button: button ?? "left",
         clickCount: clickCount ?? 1,
         backend: backend ?? "auto",
         coordinateSpace: coordinateSpace ?? "logical",
-        protectedContext: detected,
       });
 
       const res = await performClick(exec, {
@@ -256,7 +335,7 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
         clickCount,
         backend,
         coordinateSpace,
-        isProtectedContext: detected,
+        isProtectedContext: protectedActive,
       });
 
       return {
@@ -268,7 +347,7 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
   // 5. mac_move
   server.tool(
     "mac_move",
-    "Move the macOS cursor to (x, y).",
+    "Move the macOS cursor to (x, y). Escalates to requiring a protected-prompt lease when a protected prompt is active or prompt inspection is unavailable.",
     {
       target: z.string().optional(),
       x: z.number(),
@@ -276,8 +355,13 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
       backend: BackendTypeSchema.optional(),
     },
     async ({ target, x, y, backend }) => {
-      const { exec } = guard("input", "mac_move", target, { x, y, backend });
-      const res = await performMove(exec, { x, y, backend });
+      const { exec, protectedActive } = await guardInput("mac_move", target, { x, y, backend });
+      const res = await performMove(exec, {
+        x,
+        y,
+        backend,
+        isProtectedContext: protectedActive,
+      });
       return {
         content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
       };
@@ -287,7 +371,7 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
   // 6. mac_scroll
   server.tool(
     "mac_scroll",
-    "Scroll at (x, y) on the macOS screen (negative deltaY scrolls up, positive scrolls down).",
+    "Scroll at (x, y) on the macOS screen (negative deltaY scrolls up, positive scrolls down). Escalates to requiring a protected-prompt lease when a protected prompt is active or prompt inspection is unavailable.",
     {
       target: z.string().optional(),
       x: z.number(),
@@ -296,8 +380,19 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
       backend: BackendTypeSchema.optional(),
     },
     async ({ target, x, y, deltaY, backend }) => {
-      const { exec } = guard("input", "mac_scroll", target, { x, y, deltaY, backend });
-      const res = await performScroll(exec, { x, y, deltaY, backend });
+      const { exec, protectedActive } = await guardInput("mac_scroll", target, {
+        x,
+        y,
+        deltaY,
+        backend,
+      });
+      const res = await performScroll(exec, {
+        x,
+        y,
+        deltaY,
+        backend,
+        isProtectedContext: protectedActive,
+      });
       return {
         content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
       };
@@ -307,17 +402,15 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
   // 7. mac_type
   server.tool(
     "mac_type",
-    "Type non-secret text into the focused macOS UI element. Never pass passwords here; use mac_unlock_session or mac_keychain_unlock for owner-brokered credentials.",
+    "Type non-secret text into the focused macOS UI element. Never pass passwords here; use mac_unlock_session or mac_keychain_unlock for owner-brokered credentials. Escalates to requiring a protected-prompt lease when a protected prompt is active or prompt inspection is unavailable.",
     {
       target: z.string().optional(),
       text: z.string(),
       pressEnter: z.boolean().optional(),
       backend: BackendTypeSchema.optional(),
-      isProtectedPrompt: z.boolean().optional(),
     },
-    async ({ target, text, pressEnter, backend, isProtectedPrompt }) => {
-      const cap: Capability = isProtectedPrompt ? "protected-prompt" : "input";
-      const { exec } = guard(cap, "mac_type", target, {
+    async ({ target, text, pressEnter, backend }) => {
+      const { exec, protectedActive } = await guardInput("mac_type", target, {
         length: text.length,
         pressEnter: Boolean(pressEnter),
         backend: backend ?? "auto",
@@ -326,7 +419,7 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
         text,
         pressEnter,
         backend,
-        isProtectedContext: Boolean(isProtectedPrompt),
+        isProtectedContext: protectedActive,
       });
       return {
         content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
@@ -337,20 +430,21 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
   // 8. mac_key
   server.tool(
     "mac_key",
-    "Send a macOS key or shortcut (e.g., 'return', 'escape', 'tab', 'cmd+space', 'cmd+w').",
+    "Send a macOS key or shortcut (e.g., 'return', 'escape', 'tab', 'cmd+space', 'cmd+w'). Escalates to requiring a protected-prompt lease when a protected prompt is active or prompt inspection is unavailable.",
     {
       target: z.string().optional(),
       shortcut: z.string().describe("Key or chord separated by +, e.g. 'return', 'escape', 'cmd+space'"),
       backend: BackendTypeSchema.optional(),
-      isProtectedPrompt: z.boolean().optional(),
     },
-    async ({ target, shortcut, backend, isProtectedPrompt }) => {
-      const cap: Capability = isProtectedPrompt ? "protected-prompt" : "input";
-      const { exec } = guard(cap, "mac_key", target, { shortcut, backend });
+    async ({ target, shortcut, backend }) => {
+      const { exec, protectedActive } = await guardInput("mac_key", target, {
+        shortcut,
+        backend,
+      });
       const res = await performKeyShortcut(exec, {
         shortcut,
         backend,
-        isProtectedContext: Boolean(isProtectedPrompt),
+        isProtectedContext: protectedActive,
       });
       return {
         content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
