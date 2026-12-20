@@ -42,6 +42,27 @@ const ALL_CAPABILITIES: Capability[] = [
   "power-cycle",
 ];
 
+const VALID_CAPABILITIES = new Set<string>(ALL_CAPABILITIES);
+
+function parseIntInRange(raw: string, label: string, min: number, max: number): number {
+  if (!/^-?\d+$/.test(raw.trim())) {
+    throw new Error(`Invalid ${label} "${raw}": expected an integer between ${min} and ${max}.`);
+  }
+  const value = Number.parseInt(raw, 10);
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
+    throw new Error(`Invalid ${label} "${raw}": expected an integer between ${min} and ${max}.`);
+  }
+  return value;
+}
+
+function parsePositiveNumber(raw: string, label: string): number {
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value <= 0) {
+    throw new Error(`Invalid ${label} "${raw}": expected a finite positive number.`);
+  }
+  return value;
+}
+
 function parseFlags(args: string[]): { positional: string[]; flags: Map<string, string> } {
   const positional: string[] = [];
   const flags = new Map<string, string>();
@@ -112,17 +133,31 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "ui") {
+    const port = parseIntInRange(flags.get("port") ?? "4777", "--port", 0, 65535);
     const ui = await startWebUiServer({
       targetId: flags.get("target"),
       host: flags.get("host") ?? "127.0.0.1",
-      port: Number.parseInt(flags.get("port") ?? "4777", 10),
+      port,
       ownerToken: flags.get("token"),
     });
     console.log(`t3nokvm Web KVM & Owner Approval Console listening at ${ui.url}`);
     console.log(`Authenticated Owner URL (open in T3 Code preview or browser):`);
     console.log(`  ${ui.authUrl}`);
     console.log("Press Ctrl+C to stop.");
-    await new Promise(() => {});
+    await new Promise<void>((resolveStop) => {
+      let stopping = false;
+      const stop = () => {
+        if (stopping) return;
+        stopping = true;
+        void ui
+          .close()
+          .catch(() => {})
+          .finally(() => resolveStop());
+      };
+      process.once("SIGINT", stop);
+      process.once("SIGTERM", stop);
+    });
+    return;
   }
 
   if (cmd === "scenarios") {
@@ -161,21 +196,31 @@ async function main(): Promise<void> {
     ) as PolicyMode;
     const passwordEnv = flags.get("password-env") ?? "T3NOKVM_MAC_PASSWORD";
 
+    const prevTarget = Object.hasOwn(existing.targets, targetId)
+      ? existing.targets[targetId]
+      : undefined;
+
     const targetCfg: TargetConfig = {
       id: targetId,
       mode,
       host,
       sshUser: user,
-      sshPort: Number.parseInt(flags.get("ssh-port") ?? "22", 10),
-      sshIdentityFile: flags.get("ssh-key"),
-      sshHostKeyStrict: false,
-      rfbHost: "127.0.0.1",
-      rfbPort: Number.parseInt(flags.get("rfb-port") ?? "5900", 10),
+      sshPort: parseIntInRange(flags.get("ssh-port") ?? String(prevTarget?.sshPort ?? 22), "--ssh-port", 1, 65535),
+      sshIdentityFile: flags.get("ssh-key") ?? prevTarget?.sshIdentityFile,
+      sshHostKeyStrict: prevTarget?.sshHostKeyStrict ?? false,
+      macAddress: prevTarget?.macAddress,
+      wolBroadcastAddress: prevTarget?.wolBroadcastAddress,
+      powerPlug: prevTarget?.powerPlug,
+      rfbHost: prevTarget?.rfbHost ?? "127.0.0.1",
+      rfbPort: parseIntInRange(flags.get("rfb-port") ?? String(prevTarget?.rfbPort ?? 5900), "--rfb-port", 1, 65535),
       rfbTunnelOverSsh: mode === "ssh",
       rfbUsername: user,
+      rfbPasswordRef: prevTarget?.rfbPasswordRef,
       loginPasswordRef: { source: "env", varName: passwordEnv },
-      keychainPath: "~/Library/Keychains/login.keychain-db",
-      preferredBackend: "auto",
+      keychainPath: prevTarget?.keychainPath ?? "~/Library/Keychains/login.keychain-db",
+      preferredBackend: prevTarget?.preferredBackend ?? "auto",
+      macosHelperPath: prevTarget?.macosHelperPath,
+      vhidHelperPath: prevTarget?.vhidHelperPath,
     };
 
     const next = T3NoKVMConfigSchema.parse({
@@ -217,11 +262,26 @@ async function main(): Promise<void> {
   if (cmd === "grant") {
     const targetId = flags.get("target") ?? config.defaultTarget;
     const capArg = flags.get("cap") ?? "all";
-    const minutes = Number.parseFloat(flags.get("minutes") ?? "15");
-    const caps: Capability[] =
-      capArg === "all"
-        ? ALL_CAPABILITIES
-        : (capArg.split(",").map((s) => s.trim()) as Capability[]);
+    const minutes = parsePositiveNumber(flags.get("minutes") ?? "15", "--minutes");
+    let caps: Capability[];
+    if (capArg === "all") {
+      caps = ALL_CAPABILITIES;
+    } else {
+      const requested = capArg
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (requested.length === 0) {
+        throw new Error('Invalid --cap "": specify "all" or one or more capability names.');
+      }
+      const invalid = requested.filter((c) => !VALID_CAPABILITIES.has(c));
+      if (invalid.length > 0) {
+        throw new Error(
+          `Unknown capability name(s): ${invalid.join(", ")}. Valid: ${ALL_CAPABILITIES.join(", ")}`,
+        );
+      }
+      caps = requested as Capability[];
+    }
     const lease = policy.grantLease({
       capabilities: caps,
       target: targetId,
@@ -283,7 +343,7 @@ async function main(): Promise<void> {
       restartScreenSharing: flags.get("screensharing") === "true",
       disableRestoreMachineState: flags.get("restore-state") === "true",
       keepAwakeSeconds: flags.has("keep-awake")
-        ? Number.parseInt(flags.get("keep-awake")!, 10)
+        ? parseIntInRange(flags.get("keep-awake")!, "--keep-awake", 0, 86400)
         : undefined,
     });
     console.log(JSON.stringify(res, null, 2));

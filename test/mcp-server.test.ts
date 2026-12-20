@@ -13,7 +13,7 @@ afterEach(() => {
 });
 
 describe("T3NoKVM T3 Code MCP Server", () => {
-  it("registers all 14 tools and enforces owner-approved policy on elevated actions", async () => {
+  it("registers all 18 tools and enforces owner-approved policy on elevated actions", async () => {
     const dir = mkdtempSync(join(tmpdir(), "t3nokvm-mcp-"));
     dirs.push(dir);
 
@@ -75,6 +75,45 @@ describe("T3NoKVM T3 Code MCP Server", () => {
     expect(res.isError).toBe(true);
     const text = (res.content as Array<{ type: string; text?: string }>)[0]?.text ?? "";
     expect(text).toMatch(/Policy denied/i);
+
+    await client.close();
+    await server.close();
+  });
+
+  it("rejects mac_clipboard push when text is omitted", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "t3nokvm-mcp-clip-"));
+    dirs.push(dir);
+
+    const config = T3NoKVMConfigSchema.parse({
+      defaultTarget: "mac",
+      policyMode: "autonomous-lab",
+      killSwitchFile: join(dir, "KILL"),
+      auditLogFile: join(dir, "audit.jsonl"),
+      leasesFile: join(dir, "leases.json"),
+      targets: {
+        mac: {
+          id: "mac",
+          mode: "ssh",
+          host: "127.0.0.1",
+          rfbHost: "127.0.0.1",
+          rfbPort: 5900,
+          rfbTunnelOverSsh: false,
+        },
+      },
+    });
+
+    const server = createNoKvmMcpServer({ config });
+    const client = new Client({ name: "test-t3-client", version: "1.0.0" });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    const res = await client.callTool({
+      name: "mac_clipboard",
+      arguments: { target: "mac", action: "push" },
+    });
+    expect(res.isError).toBe(true);
+    const text = (res.content as Array<{ type: string; text?: string }>)[0]?.text ?? "";
+    expect(text).toMatch(/text is required/i);
 
     await client.close();
     await server.close();

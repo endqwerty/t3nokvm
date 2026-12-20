@@ -3,6 +3,7 @@ import type { TargetConfig } from "../config/schema.js";
 import { RfbClient, type RfbFrame } from "../rfb/client.js";
 import { resolveSecret } from "../security/secrets.js";
 import { openSshTunnel, type ManagedSshTunnel } from "../transport/ssh.js";
+import { targetConnectionFingerprint } from "../transport/target.js";
 
 export interface StreamFramePayload {
   seq: number;
@@ -27,23 +28,27 @@ export interface TargetSessionOptions {
 
 /**
  * Maintains a persistent SSH tunnel + persistent incremental RFB connection per target Mac.
- * Eliminates per-action reconnect overhead (drops input latency from ~2.5s to <150ms on LAN),
- * broadcasts incremental updates to subscribed UI viewers without polling idle desktops,
- * automatically reconnects with bounded exponential backoff when Wi-Fi/SSH drops,
- * and supports instant kill-switch teardown with automatic modifier/button release.
+ * Broadcasts incremental updates to subscribed UI viewers, reconnects with bounded
+ * exponential backoff, serializes inputs, and cancels cleanly on close.
  */
 export class TargetSession extends EventEmitter {
   private tunnel: ManagedSshTunnel | null = null;
   private client: RfbClient | null = null;
+  private pendingTunnel: ManagedSshTunnel | null = null;
+  private pendingClient: RfbClient | null = null;
   private connecting: Promise<void> | null = null;
-  private streaming = false;
+  private connectEpoch = 0;
+  private activeLoopToken = 0;
   private manuallyClosed = false;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private reconnectAttempts = 0;
   private seq = 0;
   private lastFrame: StreamFramePayload | null = null;
   private lastEmitMs = 0;
+  private trailingEmitTimer: NodeJS.Timeout | null = null;
+  private pendingFrameClient: RfbClient | null = null;
   private minFrameIntervalMs = 100;
+  private inputQueue: Promise<unknown> = Promise.resolve();
   private readonly autoReconnect: boolean;
   private readonly initialReconnectDelayMs: number;
   private readonly maxReconnectDelayMs: number;
@@ -72,36 +77,33 @@ export class TargetSession extends EventEmitter {
     if (this.client && this.client.isConnected()) {
       return this.client;
     }
-    if (this.connecting) {
-      await this.connecting;
-      if (this.client && this.client.isConnected()) {
-        return this.client;
-      }
-    }
-
-    this.connecting = this.connectInternal();
-    try {
-      await this.connecting;
-    } finally {
-      this.connecting = null;
-    }
-    if (!this.client) {
+    await this.runConnectSingleFlight();
+    if (!this.client || !this.client.isConnected()) {
       throw new Error(`Failed to establish persistent RFB session for ${this.target.id}`);
     }
     return this.client;
   }
 
-  private async connectInternal(): Promise<void> {
-    await this.teardownConnection();
-
-    let host = this.target.rfbHost;
-    let port = this.target.rfbPort;
-
-    if (this.target.mode === "ssh" && this.target.rfbTunnelOverSsh) {
-      this.tunnel = await openSshTunnel(this.target, this.target.rfbHost, this.target.rfbPort);
-      host = this.tunnel.localHost;
-      port = this.tunnel.localPort;
+  private async runConnectSingleFlight(): Promise<void> {
+    while (this.connecting) {
+      await this.connecting;
+      if (this.manuallyClosed || (this.client && this.client.isConnected())) {
+        return;
+      }
     }
+    const epoch = ++this.connectEpoch;
+    const p = this.connectInternal(epoch).finally(() => {
+      if (this.connecting === p) {
+        this.connecting = null;
+      }
+    });
+    this.connecting = p;
+    await p;
+  }
+
+  private async connectInternal(epoch: number): Promise<void> {
+    await this.teardownConnection();
+    if (this.manuallyClosed || epoch !== this.connectEpoch) return;
 
     const passwordRef = this.target.rfbPasswordRef ?? this.target.loginPasswordRef;
     const password = passwordRef
@@ -109,28 +111,76 @@ export class TargetSession extends EventEmitter {
       : undefined;
     const username = this.target.rfbUsername ?? this.target.sshUser ?? process.env["USER"];
 
-    const client = new RfbClient();
-    await client.connect({
-      host,
-      port,
-      username,
-      password,
-      ignoreClipboard: true,
-    });
-    this.client = client;
+    let localTunnel: ManagedSshTunnel | null = null;
+    const localClient = new RfbClient();
+    this.pendingClient = localClient;
 
-    // Fetch initial full frame immediately so viewers see screen right away
-    const initial = await client.captureFrame(15000);
-    this.publishFrame(initial, true);
+    try {
+      let host = this.target.rfbHost;
+      let port = this.target.rfbPort;
 
-    if (this.reconnectAttempts > 0) {
-      const recoveredAttempt = this.reconnectAttempts;
-      this.reconnectAttempts = 0;
-      this.emit("reconnected", { attempt: recoveredAttempt });
+      if (this.target.mode === "ssh" && this.target.rfbTunnelOverSsh) {
+        localTunnel = await openSshTunnel(this.target, this.target.rfbHost, this.target.rfbPort);
+        this.pendingTunnel = localTunnel;
+        if (this.manuallyClosed || epoch !== this.connectEpoch) {
+          if (this.pendingTunnel === localTunnel) this.pendingTunnel = null;
+          if (this.pendingClient === localClient) this.pendingClient = null;
+          localClient.close();
+          localTunnel.close();
+          return;
+        }
+        host = localTunnel.localHost;
+        port = localTunnel.localPort;
+      }
+
+      await localClient.connect({
+        host,
+        port,
+        username,
+        password,
+        ignoreClipboard: true,
+      });
+
+      if (this.manuallyClosed || epoch !== this.connectEpoch) {
+        if (this.pendingTunnel === localTunnel) this.pendingTunnel = null;
+        if (this.pendingClient === localClient) this.pendingClient = null;
+        localClient.close();
+        localTunnel?.close();
+        return;
+      }
+
+      const initial = await localClient.captureFrame(15000);
+      if (this.manuallyClosed || epoch !== this.connectEpoch) {
+        if (this.pendingTunnel === localTunnel) this.pendingTunnel = null;
+        if (this.pendingClient === localClient) this.pendingClient = null;
+        localClient.close();
+        localTunnel?.close();
+        return;
+      }
+
+      this.tunnel = localTunnel;
+      this.client = localClient;
+      this.pendingTunnel = null;
+      this.pendingClient = null;
+      localTunnel = null;
+
+      this.publishFrame(initial, true);
+
+      if (this.reconnectAttempts > 0) {
+        const recoveredAttempt = this.reconnectAttempts;
+        this.reconnectAttempts = 0;
+        this.emit("reconnected", { attempt: recoveredAttempt });
+      }
+
+      const token = ++this.activeLoopToken;
+      this.startIncrementalLoop(localClient, token);
+    } catch (err) {
+      if (this.pendingClient === localClient) this.pendingClient = null;
+      if (localTunnel && this.pendingTunnel === localTunnel) this.pendingTunnel = null;
+      localClient.close();
+      localTunnel?.close();
+      throw err;
     }
-
-    // Start single-reader incremental RFB loop
-    this.startIncrementalLoop(client);
   }
 
   private clearReconnectTimer(): void {
@@ -138,6 +188,14 @@ export class TargetSession extends EventEmitter {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+  }
+
+  private clearTrailingEmitTimer(): void {
+    if (this.trailingEmitTimer) {
+      clearTimeout(this.trailingEmitTimer);
+      this.trailingEmitTimer = null;
+    }
+    this.pendingFrameClient = null;
   }
 
   private scheduleReconnect(reason: string): void {
@@ -156,44 +214,60 @@ export class TargetSession extends EventEmitter {
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       if (this.manuallyClosed) return;
-      void this.connectInternal().catch((err) => {
+      void this.runConnectSingleFlight().catch((err) => {
         const msg = err instanceof Error ? err.message : String(err);
         this.scheduleReconnect(msg);
       });
     }, delayMs);
   }
 
-  private startIncrementalLoop(client: RfbClient): void {
-    if (this.streaming) return;
-    this.streaming = true;
+  private scheduleTrailingEmit(client: RfbClient): void {
+    this.pendingFrameClient = client;
+    if (this.trailingEmitTimer) return;
+    const waitMs = Math.max(0, this.minFrameIntervalMs - (Date.now() - this.lastEmitMs));
+    this.trailingEmitTimer = setTimeout(() => {
+      const pending = this.pendingFrameClient;
+      this.trailingEmitTimer = null;
+      this.pendingFrameClient = null;
+      if (!pending || this.manuallyClosed || this.client !== pending || !pending.isConnected()) {
+        return;
+      }
+      try {
+        this.publishFrame(pending.snapshot(), true);
+      } catch {}
+    }, waitMs);
+  }
 
+  private startIncrementalLoop(client: RfbClient, token: number): void {
     void (async () => {
       let dropReason: string | null = null;
       try {
-        while (this.streaming && this.client === client && client.isConnected()) {
+        while (this.activeLoopToken === token && this.client === client && client.isConnected()) {
           await client.requestUpdate(true);
-          // RFC 6143 allows long waits when desktop is completely idle
           const update = await client.readNextUpdate(60_000);
-          if (!this.streaming || this.client !== client) break;
+          if (this.activeLoopToken !== token || this.client !== client) break;
           if (update.resized) {
             await client.requestUpdate(false);
             await client.readNextUpdate(15_000);
+            if (this.activeLoopToken !== token || this.client !== client) break;
           }
           if (update.rectCount > 0 || update.resized) {
             const now = Date.now();
             if (now - this.lastEmitMs >= this.minFrameIntervalMs || update.resized) {
-              this.publishFrame(client.snapshot(), false);
+              this.clearTrailingEmitTimer();
+              this.publishFrame(client.snapshot(), update.resized);
+            } else {
+              this.scheduleTrailingEmit(client);
             }
           }
         }
       } catch (err) {
-        if (this.streaming && !this.manuallyClosed) {
+        if (this.activeLoopToken === token && this.client === client && !this.manuallyClosed) {
           dropReason = err instanceof Error ? err.message : String(err);
           this.emit("disconnected", dropReason);
         }
       } finally {
-        this.streaming = false;
-        if (dropReason && !this.manuallyClosed) {
+        if (dropReason && !this.manuallyClosed && this.client === client && this.activeLoopToken === token) {
           await this.teardownConnection();
           this.scheduleReconnect(dropReason);
         }
@@ -218,16 +292,28 @@ export class TargetSession extends EventEmitter {
     this.emit("frame", payload);
   }
 
+  private enqueueInput<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.inputQueue.then(fn, fn);
+    this.inputQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
   async snapshotNow(): Promise<StreamFramePayload> {
     const client = await this.ensureConnected();
     const frame = client.snapshot();
+    this.clearTrailingEmitTimer();
     this.publishFrame(frame, true);
     return this.lastFrame!;
   }
 
   async pointer(x: number, y: number, buttonMask: number): Promise<void> {
-    const client = await this.ensureConnected();
-    await client.sendPointerEvent(x, y, buttonMask);
+    return this.enqueueInput(async () => {
+      const client = await this.ensureConnected();
+      await client.sendPointerEvent(x, y, buttonMask);
+    });
   }
 
   async click(
@@ -236,28 +322,38 @@ export class TargetSession extends EventEmitter {
     button: "left" | "middle" | "right" = "left",
     clickCount = 1,
   ): Promise<void> {
-    const client = await this.ensureConnected();
-    await client.click(x, y, button, clickCount);
+    return this.enqueueInput(async () => {
+      const client = await this.ensureConnected();
+      await client.click(x, y, button, clickCount);
+    });
   }
 
   async scroll(x: number, y: number, deltaY: number): Promise<void> {
-    const client = await this.ensureConnected();
-    await client.scroll(x, y, deltaY);
+    return this.enqueueInput(async () => {
+      const client = await this.ensureConnected();
+      await client.scroll(x, y, deltaY);
+    });
   }
 
   async keyEvent(keysym: number, down: boolean): Promise<void> {
-    const client = await this.ensureConnected();
-    await client.sendKeyEvent(keysym, down);
+    return this.enqueueInput(async () => {
+      const client = await this.ensureConnected();
+      await client.sendKeyEvent(keysym, down);
+    });
   }
 
   async pressShortcut(shortcut: string): Promise<void> {
-    const client = await this.ensureConnected();
-    await client.pressShortcut(shortcut);
+    return this.enqueueInput(async () => {
+      const client = await this.ensureConnected();
+      await client.pressShortcut(shortcut);
+    });
   }
 
   async typeText(text: string): Promise<void> {
-    const client = await this.ensureConnected();
-    await client.typeText(text, 15);
+    return this.enqueueInput(async () => {
+      const client = await this.ensureConnected();
+      await client.typeText(text, 15);
+    });
   }
 
   async releaseAllInputs(): Promise<void> {
@@ -267,20 +363,35 @@ export class TargetSession extends EventEmitter {
   }
 
   private async teardownConnection(): Promise<void> {
-    this.streaming = false;
-    if (this.client) {
-      await this.client.releaseAllInputs().catch(() => {});
-      this.client.close();
-      this.client = null;
+    this.activeLoopToken += 1;
+    this.clearTrailingEmitTimer();
+    const pendingClient = this.pendingClient;
+    const pendingTunnel = this.pendingTunnel;
+    this.pendingClient = null;
+    this.pendingTunnel = null;
+    if (pendingClient) {
+      pendingClient.close();
     }
-    if (this.tunnel) {
-      this.tunnel.close();
-      this.tunnel = null;
+    if (pendingTunnel) {
+      pendingTunnel.close();
+    }
+
+    const client = this.client;
+    const tunnel = this.tunnel;
+    this.client = null;
+    this.tunnel = null;
+    if (client) {
+      await client.releaseAllInputs().catch(() => {});
+      client.close();
+    }
+    if (tunnel) {
+      tunnel.close();
     }
   }
 
   async close(): Promise<void> {
     this.manuallyClosed = true;
+    this.connectEpoch += 1;
     this.clearReconnectTimer();
     this.reconnectAttempts = 0;
     await this.teardownConnection();
@@ -288,19 +399,24 @@ export class TargetSession extends EventEmitter {
 }
 
 export class TargetSessionManager {
-  private readonly sessions = new Map<string, TargetSession>();
+  private readonly sessions = new Map<string, { session: TargetSession; fingerprint: string }>();
 
   getOrCreate(target: TargetConfig): TargetSession {
-    let session = this.sessions.get(target.id);
-    if (!session) {
-      session = new TargetSession(target);
-      this.sessions.set(target.id, session);
+    const fingerprint = targetConnectionFingerprint(target);
+    const existing = this.sessions.get(target.id);
+    if (existing && existing.fingerprint === fingerprint) {
+      return existing.session;
     }
+    if (existing) {
+      void existing.session.close().catch(() => {});
+    }
+    const session = new TargetSession(target);
+    this.sessions.set(target.id, { session, fingerprint });
     return session;
   }
 
   async killAll(): Promise<void> {
-    const all = [...this.sessions.values()];
+    const all = [...this.sessions.values()].map((e) => e.session);
     this.sessions.clear();
     await Promise.all(all.map((s) => s.close().catch(() => {})));
   }

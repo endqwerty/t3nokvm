@@ -1,11 +1,17 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { createServer } from "node:net";
+import { createConnection, createServer } from "node:net";
 import type { TargetConfig } from "../config/schema.js";
 
 export interface ExecResult {
   stdout: string;
   stderr: string;
   exitCode: number;
+}
+
+const MAX_TUNNEL_STDERR_BYTES = 8192;
+
+function formatHostForForward(host: string): string {
+  return host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
 }
 
 export function buildSshBaseArgs(target: TargetConfig): string[] {
@@ -18,6 +24,8 @@ export function buildSshBaseArgs(target: TargetConfig): string[] {
     "ServerAliveInterval=15",
     "-o",
     "ServerAliveCountMax=3",
+    "-o",
+    target.sshHostKeyStrict ? "StrictHostKeyChecking=yes" : "StrictHostKeyChecking=accept-new",
     "-p",
     String(target.sshPort),
   ];
@@ -25,7 +33,7 @@ export function buildSshBaseArgs(target: TargetConfig): string[] {
     args.push("-i", target.sshIdentityFile);
   }
   const dest = target.sshUser ? `${target.sshUser}@${target.host}` : target.host;
-  args.push(dest);
+  args.push("--", dest);
   return args;
 }
 
@@ -60,6 +68,7 @@ export function runCommand(
     child.stderr.on("data", (d: Buffer) => {
       stderr += d.toString("utf8");
     });
+    child.stdin.on("error", () => {});
     child.on("error", (err) => {
       if (!finished) {
         finished = true;
@@ -123,13 +132,15 @@ export async function openSshTunnel(
   const localPort = await findFreeLocalPort();
   const baseArgs = buildSshBaseArgs(target);
   const dest = baseArgs.pop()!;
+  baseArgs.pop();
   const args = [
     ...baseArgs,
     "-N",
     "-o",
     "ExitOnForwardFailure=yes",
     "-L",
-    `127.0.0.1:${localPort}:${remoteHost}:${remotePort}`,
+    `127.0.0.1:${localPort}:${formatHostForForward(remoteHost)}:${remotePort}`,
+    "--",
     dest,
   ];
 
@@ -139,62 +150,92 @@ export async function openSshTunnel(
   });
 
   let stderrBuf = "";
+  let exited = false;
+  let exitCode: number | null = null;
+  let spawnError: Error | null = null;
+
   child.stderr?.on("data", (d: Buffer) => {
     stderrBuf += d.toString("utf8");
+    if (stderrBuf.length > MAX_TUNNEL_STDERR_BYTES) {
+      stderrBuf = stderrBuf.slice(-MAX_TUNNEL_STDERR_BYTES);
+    }
+  });
+  child.once("exit", (code) => {
+    exited = true;
+    exitCode = code;
+  });
+  child.once("error", (err) => {
+    exited = true;
+    spawnError = err;
   });
 
-  await waitForLocalPort(localPort, child, timeoutMs, () => stderrBuf);
+  const killChild = () => {
+    if (!exited && !child.killed) {
+      child.kill();
+    }
+  };
+
+  try {
+    await waitForLocalPort(
+      localPort,
+      timeoutMs,
+      () => ({ exited, exitCode, spawnError, stderr: stderrBuf }),
+    );
+  } catch (err) {
+    killChild();
+    throw err;
+  }
 
   return {
     localHost: "127.0.0.1",
     localPort,
-    close: () => {
-      if (!child.killed) {
-        child.kill();
-      }
-    },
+    close: killChild,
   };
 }
 
 async function waitForLocalPort(
   port: number,
-  child: ChildProcess,
   timeoutMs: number,
-  getStderr: () => string,
+  getState: () => {
+    exited: boolean;
+    exitCode: number | null;
+    spawnError: Error | null;
+    stderr: string;
+  },
 ): Promise<void> {
-  const { createConnection } = await import("node:net");
   const deadline = Date.now() + timeoutMs;
 
-  let exited = false;
-  let exitCode: number | null = null;
-  child.once("exit", (code) => {
-    exited = true;
-    exitCode = code;
-  });
-
   while (Date.now() < deadline) {
-    if (exited) {
+    const state = getState();
+    if (state.spawnError) {
+      throw new Error(`Failed to spawn ssh tunnel: ${state.spawnError.message}`);
+    }
+    if (state.exited) {
       throw new Error(
-        `SSH tunnel exited early (code ${exitCode}): ${getStderr().trim() || "no stderr"}`,
+        `SSH tunnel exited early (code ${state.exitCode}): ${state.stderr.trim() || "no stderr"}`,
       );
     }
+    const probeTimeout = Math.max(50, Math.min(500, deadline - Date.now()));
     const ok = await new Promise<boolean>((resolve) => {
       const s = createConnection({ host: "127.0.0.1", port });
-      s.once("connect", () => {
+      let settled = false;
+      const done = (result: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(t);
         s.destroy();
-        resolve(true);
-      });
-      s.once("error", () => {
-        s.destroy();
-        resolve(false);
-      });
+        resolve(result);
+      };
+      const t = setTimeout(() => done(false), probeTimeout);
+      s.once("connect", () => done(true));
+      s.once("error", () => done(false));
     });
     if (ok) return;
     await new Promise((r) => setTimeout(r, 150));
   }
 
-  child.kill();
+  const finalState = getState();
   throw new Error(
-    `Timed out waiting for SSH tunnel on 127.0.0.1:${port}: ${getStderr().trim()}`,
+    `Timed out waiting for SSH tunnel on 127.0.0.1:${port}: ${finalState.stderr.trim()}`,
   );
 }

@@ -157,4 +157,128 @@ describe("TargetSession exponential-backoff auto-reconnect", () => {
     await session.close();
     expect(session.isActive()).toBe(false);
   });
+
+  it("aborts an in-flight connect when close() is called before handshake finishes", async () => {
+    const sockets = new Set<Socket>();
+    const server = createServer((socket) => {
+      sockets.add(socket);
+      socket.on("close", () => sockets.delete(socket));
+      socket.write("RFB 003.008\n");
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    activeClose = () =>
+      new Promise((res) => {
+        for (const s of sockets) s.destroy();
+        server.close(() => res());
+      });
+
+    const target = TargetConfigSchema.parse({
+      id: "mac-close-during-connect",
+      mode: "local",
+      host: "127.0.0.1",
+      rfbHost: "127.0.0.1",
+      rfbPort: port,
+      rfbTunnelOverSsh: false,
+    });
+    const session = new TargetSession(target, { autoReconnect: false });
+    const connectPromise = session.ensureConnected().catch(() => null);
+    await new Promise((r) => setTimeout(r, 50));
+    await session.close();
+    await connectPromise;
+    expect(session.isActive()).toBe(false);
+  });
+
+  it("emits a trailing-edge frame when updates arrive within the throttle interval", async () => {
+    let updateCount = 0;
+    const sockets = new Set<Socket>();
+    const server = createServer((socket) => {
+      sockets.add(socket);
+      socket.on("close", () => sockets.delete(socket));
+      let stage: "ver" | "sec" | "init" | "loop" = "ver";
+      let buf = Buffer.alloc(0);
+      socket.write("RFB 003.008\n");
+      socket.on("data", (chunk: Buffer) => {
+        buf = Buffer.concat([buf, chunk]);
+        while (true) {
+          if (stage === "ver") {
+            if (buf.length < 12) return;
+            buf = buf.subarray(12);
+            socket.write(Buffer.from([1, 1]));
+            stage = "sec";
+          } else if (stage === "sec") {
+            if (buf.length < 1) return;
+            buf = buf.subarray(1);
+            socket.write(Buffer.alloc(4, 0));
+            stage = "init";
+          } else if (stage === "init") {
+            if (buf.length < 1) return;
+            buf = buf.subarray(1);
+            const init = Buffer.alloc(28);
+            init.writeUInt16BE(2, 0);
+            init.writeUInt16BE(2, 2);
+            init.writeUInt32BE(4, 20);
+            Buffer.from("Mac!").copy(init, 24);
+            socket.write(init);
+            stage = "loop";
+          } else {
+            if (buf.length < 1) return;
+            const t = buf[0]!;
+            if (t === 0) {
+              if (buf.length < 20) return;
+              buf = buf.subarray(20);
+            } else if (t === 2) {
+              if (buf.length < 4) return;
+              const n = buf.readUInt16BE(2);
+              if (buf.length < 4 + n * 4) return;
+              buf = buf.subarray(4 + n * 4);
+            } else if (t === 3) {
+              if (buf.length < 10) return;
+              const inc = buf[1] === 1;
+              buf = buf.subarray(10);
+              if (!inc || updateCount === 0) {
+                if (inc) updateCount += 1;
+                const hdr = Buffer.alloc(16);
+                hdr[0] = 0;
+                hdr.writeUInt16BE(1, 2);
+                hdr.writeUInt16BE(0, 4);
+                hdr.writeUInt16BE(0, 6);
+                hdr.writeUInt16BE(2, 8);
+                hdr.writeUInt16BE(2, 10);
+                hdr.writeInt32BE(0, 12);
+                const val = inc ? 50 : 200;
+                socket.write(Buffer.concat([hdr, Buffer.alloc(16, val)]));
+              }
+            } else {
+              return;
+            }
+          }
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    activeClose = () =>
+      new Promise((res) => {
+        for (const s of sockets) s.destroy();
+        server.close(() => res());
+      });
+
+    const target = TargetConfigSchema.parse({
+      id: "mac-throttle-test",
+      mode: "local",
+      host: "127.0.0.1",
+      rfbHost: "127.0.0.1",
+      rfbPort: port,
+      rfbTunnelOverSsh: false,
+    });
+    const session = new TargetSession(target, { autoReconnect: false });
+    const frames: number[] = [];
+    session.on("frame", (f: { seq: number }) => frames.push(f.seq));
+
+    await session.ensureConnected();
+    await new Promise((r) => setTimeout(r, 250));
+    await session.close();
+    expect(frames.length).toBeGreaterThanOrEqual(2);
+  });
 });

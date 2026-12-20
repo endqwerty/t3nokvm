@@ -40,7 +40,7 @@ import { executePowerCycle } from "../power/provider.js";
 import { sendWakeOnLan } from "../power/wol.js";
 import { AuditLogger } from "../security/audit.js";
 import { PolicyEngine, type Capability } from "../security/policy.js";
-import { TargetExecutor } from "../transport/target.js";
+import { evictRfbPool, TargetExecutor } from "../transport/target.js";
 import { runMacVerificationSuite } from "../verify/runner.js";
 
 export interface CreateServerOptions {
@@ -54,7 +54,7 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
 
   const server = new McpServer({
     name: "t3nokvm",
-    version: "0.2.0",
+    version: "0.2.1",
   });
 
   function guard(
@@ -79,6 +79,9 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
 
     const decision = policy.evaluate(capability, target.id);
     if (!decision.allowed) {
+      if (policy.isKilled()) {
+        evictRfbPool();
+      }
       audit.record({
         actor,
         target: target.id,
@@ -101,7 +104,7 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
       metadata,
     });
 
-    return { config, exec: new TargetExecutor(target), audit, policy };
+    return { config, exec: new TargetExecutor(target, { poolRfb: true }), audit, policy };
   }
 
   // 1. mac_status
@@ -114,7 +117,7 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
     async ({ target }) => {
       const { config, exec, policy } = guard("observe", "mac_status", target);
       const [health, keychain, filevault, prompts] = await Promise.all([
-        inspectMacHealth(exec),
+        inspectMacHealth(exec).catch((e) => ({ error: String(e) })),
         getKeychainStatus(exec).catch((e) => ({ error: String(e) })),
         getFileVaultStatus(exec).catch((e) => ({ error: String(e) })),
         inspectActivePrompts(exec).catch((e) => ({ error: String(e) })),
@@ -567,7 +570,10 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
         const res = await pullMacClipboard(exec);
         return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
       }
-      const res = await pushMacClipboard(exec, text ?? "");
+      if (text === undefined) {
+        throw new Error("text is required when action='push'.");
+      }
+      const res = await pushMacClipboard(exec, text);
       return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
     },
   );
@@ -659,5 +665,14 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
 export async function startStdioMcpServer(): Promise<void> {
   const server = createNoKvmMcpServer();
   const transport = new StdioServerTransport();
+  transport.onclose = () => evictRfbPool();
+  process.once("SIGINT", () => {
+    evictRfbPool(undefined, { syncOnly: true });
+    process.exit(130);
+  });
+  process.once("SIGTERM", () => {
+    evictRfbPool(undefined, { syncOnly: true });
+    process.exit(143);
+  });
   await server.connect(transport);
 }
