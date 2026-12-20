@@ -80,12 +80,18 @@ struct T3NoKVMMacOSMain {
                 let width = Int(flagValue(args, "--width") ?? "1920") ?? 1920
                 let height = Int(flagValue(args, "--height") ?? "1080") ?? 1080
                 let hiDpi = args.contains("--hidpi")
+                let enableWifiHeal = args.contains("--wifi-heal")
+                let wifiDevice = flagValue(args, "--wifi-device")
+                let wifiThreshold = Int(flagValue(args, "--wifi-fail-threshold") ?? "15") ?? 15
                 AquaWatchdog.run(
                     intervalSeconds: interval,
                     enableVirtualDisplay: enableVd,
                     displayWidth: width,
                     displayHeight: height,
-                    hiDpi: hiDpi
+                    hiDpi: hiDpi,
+                    enableWifiHeal: enableWifiHeal,
+                    wifiDeviceOverride: wifiDevice,
+                    wifiFailThreshold: wifiThreshold
                 )
 
             case "keychain-status":

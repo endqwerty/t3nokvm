@@ -2,6 +2,12 @@
 
 All notable changes to `t3nokvm` will be documented in this file.
 
+## [0.2.1] - 2026-12-20
+
+### Added
+- **Exponential-Backoff RFB Auto-Reconnect (`src/runtime/target-session.ts`, `src/ui/server.ts`)**: `TargetSession` automatically reconnects with bounded exponential backoff (`1s -> 15s`) after Wi-Fi or SSH drops, streams `reconnecting`/`reconnected` status to the Web KVM console, and cancels cleanly on `close()` / Kill Switch.
+- **Optional macOS Wi-Fi Self-Heal (`Watchdog.swift`, `scripts/install-watchdog.sh`)**: `--wifi-heal` (`WITH_WIFI_HEAL=true`) monitors default gateway reachability and automatically bounces the Wi-Fi device via `networksetup -setairportpower` after sustained loss with a 120s cooldown.
+
 ## [0.2.0] - 2026-12-20
 
 ### Added
