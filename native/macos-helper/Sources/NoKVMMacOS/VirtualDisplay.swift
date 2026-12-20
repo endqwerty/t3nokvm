@@ -1,0 +1,79 @@
+import CoreGraphics
+import Foundation
+
+/// Creates a persistent software-backed headless virtual monitor using Apple's
+/// CoreGraphics `CGVirtualDisplay` runtime classes (same mechanism as DeskPad/BetterDisplay).
+/// Keeps the virtual monitor alive until SIGTERM/SIGINT so headless Macs stay attached
+/// without an HDMI dummy plug and do not collapse displays on Screen Sharing disconnect.
+enum VirtualDisplayHost {
+    static func run(width: Int, height: Int, hiDpi: Bool) throws -> Never {
+        guard
+            let descriptorClass = NSClassFromString("CGVirtualDisplayDescriptor") as? NSObject.Type,
+            let settingsClass = NSClassFromString("CGVirtualDisplaySettings") as? NSObject.Type,
+            let modeClass = NSClassFromString("CGVirtualDisplayMode") as? NSObject.Type,
+            let displayClass = NSClassFromString("CGVirtualDisplay") as? NSObject.Type
+        else {
+            throw NSError(
+                domain: "nokvm.virtualdisplay",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "CGVirtualDisplay runtime classes are unavailable on this macOS version."]
+            )
+        }
+
+        let descriptor = descriptorClass.init()
+        descriptor.setValue("NoKVM Virtual Display", forKey: "name")
+        descriptor.setValue(UInt32(width * (hiDpi ? 2 : 1)), forKey: "maxPixelsWide")
+        descriptor.setValue(UInt32(height * (hiDpi ? 2 : 1)), forKey: "maxPixelsHigh")
+        descriptor.setValue(NSValue(size: NSSize(width: 527, height: 296)), forKey: "sizeInMillimeters")
+        descriptor.setValue(UInt32(0x1337), forKey: "productID")
+        descriptor.setValue(UInt32(0x4E4B), forKey: "vendorID")
+        descriptor.setValue(UInt32(0x0001), forKey: "serialNum")
+        descriptor.setValue(DispatchQueue.main, forKey: "queue")
+
+        let initSel = NSSelectorFromString("initWithDescriptor:")
+        guard displayClass.instancesRespond(to: initSel) else {
+            throw NSError(
+                domain: "nokvm.virtualdisplay",
+                code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "CGVirtualDisplay.initWithDescriptor: selector missing."]
+            )
+        }
+
+        let displayAlloc = displayClass.perform(NSSelectorFromString("alloc"))?.takeUnretainedValue() as? NSObject
+        guard let display = displayAlloc?.perform(initSel, with: descriptor)?.takeUnretainedValue() as? NSObject else {
+            throw NSError(
+                domain: "nokvm.virtualdisplay",
+                code: 3,
+                userInfo: [NSLocalizedDescriptionKey: "Failed to initialize CGVirtualDisplay. Ensure an active Aqua GUI session is logged in."]
+            )
+        }
+
+        // Build mode via initWithWidth:height:refreshRate:
+        let modeObj: NSObject = {
+            let m = modeClass.init()
+            m.setValue(UInt32(width), forKey: "width")
+            m.setValue(UInt32(height), forKey: "height")
+            m.setValue(60.0, forKey: "refreshRate")
+            return m
+        }()
+
+        let settings = settingsClass.init()
+        settings.setValue(hiDpi ? UInt32(1) : UInt32(0), forKey: "hiDPI")
+        settings.setValue([modeObj], forKey: "modes")
+
+        let applySel = NSSelectorFromString("applySettings:")
+        if display.responds(to: applySel) {
+            _ = display.perform(applySel, with: settings)
+        }
+
+        let displayID = display.value(forKey: "displayID") as? UInt32 ?? 0
+        print("{\"status\":\"running\",\"displayID\":\(displayID),\"width\":\(width),\"height\":\(height),\"hiDpi\":\(hiDpi)}")
+        fflush(stdout)
+
+        // Retain `display` strongly for the process lifetime
+        withExtendedLifetime(display) {
+            RunLoop.main.run()
+        }
+        exit(0)
+    }
+}
