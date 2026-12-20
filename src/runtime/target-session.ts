@@ -13,10 +13,23 @@ export interface StreamFramePayload {
   desktopName: string;
 }
 
+export interface ReconnectEvent {
+  attempt: number;
+  delayMs: number;
+  reason: string;
+}
+
+export interface TargetSessionOptions {
+  autoReconnect?: boolean;
+  initialReconnectDelayMs?: number;
+  maxReconnectDelayMs?: number;
+}
+
 /**
  * Maintains a persistent SSH tunnel + persistent incremental RFB connection per target Mac.
  * Eliminates per-action reconnect overhead (drops input latency from ~2.5s to <150ms on LAN),
  * broadcasts incremental updates to subscribed UI viewers without polling idle desktops,
+ * automatically reconnects with bounded exponential backoff when Wi-Fi/SSH drops,
  * and supports instant kill-switch teardown with automatic modifier/button release.
  */
 export class TargetSession extends EventEmitter {
@@ -24,13 +37,25 @@ export class TargetSession extends EventEmitter {
   private client: RfbClient | null = null;
   private connecting: Promise<void> | null = null;
   private streaming = false;
+  private manuallyClosed = false;
+  private reconnectTimer: NodeJS.Timeout | null = null;
+  private reconnectAttempts = 0;
   private seq = 0;
   private lastFrame: StreamFramePayload | null = null;
   private lastEmitMs = 0;
-  private minFrameIntervalMs = 100; // cap PNG encode/push at ~10 fps for smooth browser rendering without CPU saturation
+  private minFrameIntervalMs = 100;
+  private readonly autoReconnect: boolean;
+  private readonly initialReconnectDelayMs: number;
+  private readonly maxReconnectDelayMs: number;
 
-  constructor(public readonly target: TargetConfig) {
+  constructor(
+    public readonly target: TargetConfig,
+    options: TargetSessionOptions = {},
+  ) {
     super();
+    this.autoReconnect = options.autoReconnect ?? true;
+    this.initialReconnectDelayMs = options.initialReconnectDelayMs ?? 1000;
+    this.maxReconnectDelayMs = options.maxReconnectDelayMs ?? 15000;
   }
 
   isActive(): boolean {
@@ -42,6 +67,8 @@ export class TargetSession extends EventEmitter {
   }
 
   async ensureConnected(): Promise<RfbClient> {
+    this.manuallyClosed = false;
+    this.clearReconnectTimer();
     if (this.client && this.client.isConnected()) {
       return this.client;
     }
@@ -65,7 +92,7 @@ export class TargetSession extends EventEmitter {
   }
 
   private async connectInternal(): Promise<void> {
-    await this.close();
+    await this.teardownConnection();
 
     let host = this.target.rfbHost;
     let port = this.target.rfbPort;
@@ -96,8 +123,44 @@ export class TargetSession extends EventEmitter {
     const initial = await client.captureFrame(15000);
     this.publishFrame(initial, true);
 
+    if (this.reconnectAttempts > 0) {
+      const recoveredAttempt = this.reconnectAttempts;
+      this.reconnectAttempts = 0;
+      this.emit("reconnected", { attempt: recoveredAttempt });
+    }
+
     // Start single-reader incremental RFB loop
     this.startIncrementalLoop(client);
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private scheduleReconnect(reason: string): void {
+    if (!this.autoReconnect || this.manuallyClosed || this.reconnectTimer) {
+      return;
+    }
+    this.reconnectAttempts += 1;
+    const attempt = this.reconnectAttempts;
+    const delayMs = Math.min(
+      this.maxReconnectDelayMs,
+      this.initialReconnectDelayMs * Math.pow(2, attempt - 1),
+    );
+    const event: ReconnectEvent = { attempt, delayMs, reason };
+    this.emit("reconnecting", event);
+
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.manuallyClosed) return;
+      void this.connectInternal().catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.scheduleReconnect(msg);
+      });
+    }, delayMs);
   }
 
   private startIncrementalLoop(client: RfbClient): void {
@@ -105,6 +168,7 @@ export class TargetSession extends EventEmitter {
     this.streaming = true;
 
     void (async () => {
+      let dropReason: string | null = null;
       try {
         while (this.streaming && this.client === client && client.isConnected()) {
           await client.requestUpdate(true);
@@ -123,11 +187,16 @@ export class TargetSession extends EventEmitter {
           }
         }
       } catch (err) {
-        if (this.streaming) {
-          this.emit("disconnected", err instanceof Error ? err.message : String(err));
+        if (this.streaming && !this.manuallyClosed) {
+          dropReason = err instanceof Error ? err.message : String(err);
+          this.emit("disconnected", dropReason);
         }
       } finally {
         this.streaming = false;
+        if (dropReason && !this.manuallyClosed) {
+          await this.teardownConnection();
+          this.scheduleReconnect(dropReason);
+        }
       }
     })();
   }
@@ -197,7 +266,7 @@ export class TargetSession extends EventEmitter {
     }
   }
 
-  async close(): Promise<void> {
+  private async teardownConnection(): Promise<void> {
     this.streaming = false;
     if (this.client) {
       await this.client.releaseAllInputs().catch(() => {});
@@ -208,6 +277,13 @@ export class TargetSession extends EventEmitter {
       this.tunnel.close();
       this.tunnel = null;
     }
+  }
+
+  async close(): Promise<void> {
+    this.manuallyClosed = true;
+    this.clearReconnectTimer();
+    this.reconnectAttempts = 0;
+    await this.teardownConnection();
   }
 }
 

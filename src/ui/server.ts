@@ -589,8 +589,20 @@ export async function startWebUiServer(options: StartUiOptions = {}): Promise<{
             res.write(`event: status\ndata: disconnected (${msg})\n\n`);
           }
         };
+        const onReconnecting = (ev: { attempt: number; delayMs: number }) => {
+          if (!res.writableEnded) {
+            res.write(`event: status\ndata: reconnecting (attempt #${ev.attempt} in ${Math.round(ev.delayMs / 1000)}s)...\n\n`);
+          }
+        };
+        const onReconnected = () => {
+          if (!res.writableEnded) {
+            res.write(`event: status\ndata: reconnected\n\n`);
+          }
+        };
         session.on("frame", onFrame);
         session.on("disconnected", onDisconnected);
+        session.on("reconnecting", onReconnecting);
+        session.on("reconnected", onReconnected);
 
         const cached = session.getLastFrame();
         if (cached) onFrame(cached);
@@ -601,6 +613,8 @@ export async function startWebUiServer(options: StartUiOptions = {}): Promise<{
         req.on("close", () => {
           session.off("frame", onFrame);
           session.off("disconnected", onDisconnected);
+          session.off("reconnecting", onReconnecting);
+          session.off("reconnected", onReconnected);
           sseClients.delete(res);
         });
         return;
