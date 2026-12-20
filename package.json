@@ -1,0 +1,58 @@
+{
+  "name": "nokvm",
+  "version": "0.1.0",
+  "description": "Software-based alternative to hardware KVMs for macOS AI agents with native T3 Code MCP integration.",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "nokvm": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "scripts",
+    "native",
+    "docs",
+    "README.md",
+    "LICENSE",
+    "SECURITY.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "start:mcp": "node dist/cli.js mcp"
+  },
+  "keywords": [
+    "macos",
+    "kvm",
+    "mcp",
+    "t3-code",
+    "ai-agents",
+    "rfb",
+    "vnc",
+    "screen-sharing",
+    "driverkit",
+    "filevault",
+    "keychain",
+    "screencapturekit"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/omaribrahim6/nokvm.git"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.25.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "typescript": "^5.8.2",
+    "vitest": "^3.0.7"
+  }
+}

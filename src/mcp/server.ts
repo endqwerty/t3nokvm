@@ -1,0 +1,543 @@
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { z } from "zod";
+import { BackendTypeSchema, type NoKVMConfig } from "../config/schema.js";
+import {
+  getAuditLogPath,
+  getKillSwitchPath,
+  getLeasesPath,
+  loadConfig,
+  resolveTarget,
+} from "../config/store.js";
+import {
+  captureScreenshot,
+  manageVirtualDisplay,
+  performBrokeredUnlock,
+  performClick,
+  performKeyShortcut,
+  performMove,
+  performScroll,
+  performTypeText,
+} from "../macos/backends.js";
+import {
+  getFileVaultStatus,
+  triggerAuthenticatedReboot,
+  unlockPrebootFileVaultOverSsh,
+} from "../macos/filevault.js";
+import { inspectMacHealth, recoverMacServices } from "../macos/health.js";
+import {
+  getKeychainStatus,
+  hardenHeadlessKeychain,
+  unlockKeychain,
+} from "../macos/keychain.js";
+import { inspectActivePrompts } from "../macos/prompts.js";
+import { AuditLogger } from "../security/audit.js";
+import { PolicyEngine, type Capability } from "../security/policy.js";
+import { TargetExecutor } from "../transport/target.js";
+import { runMacVerificationSuite } from "../verify/runner.js";
+
+export interface CreateServerOptions {
+  config?: NoKVMConfig;
+  actor?: string;
+}
+
+export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServer {
+  const getConfig = () => options.config ?? loadConfig();
+  const actor = options.actor ?? "t3-code-agent";
+
+  const server = new McpServer({
+    name: "nokvm",
+    version: "0.1.0",
+  });
+
+  function guard(
+    capability: Capability,
+    action: string,
+    targetId: string | undefined,
+    metadata?: Record<string, unknown>,
+  ): {
+    config: NoKVMConfig;
+    exec: TargetExecutor;
+    audit: AuditLogger;
+    policy: PolicyEngine;
+  } {
+    const config = getConfig();
+    const target = resolveTarget(config, targetId);
+    const policy = new PolicyEngine(
+      config.policyMode,
+      getKillSwitchPath(config),
+      getLeasesPath(config),
+    );
+    const audit = new AuditLogger(getAuditLogPath(config));
+
+    const decision = policy.evaluate(capability, target.id);
+    if (!decision.allowed) {
+      audit.record({
+        actor,
+        target: target.id,
+        action,
+        capability,
+        decision: "deny",
+        reason: decision.reason,
+        metadata,
+      });
+      throw new Error(`Policy denied "${action}": ${decision.reason}`);
+    }
+
+    audit.record({
+      actor,
+      target: target.id,
+      action,
+      capability,
+      decision: "allow",
+      reason: decision.reason,
+      metadata,
+    });
+
+    return { config, exec: new TargetExecutor(target), audit, policy };
+  }
+
+  // 1. mac_status
+  server.tool(
+    "mac_status",
+    "Inspect macOS host health: Screen Sharing/RFB, pboard clipboard daemon, Keychain lock state, FileVault pre-boot SSH readiness, active protected prompts, policy mode, and kill switch status.",
+    {
+      target: z.string().optional().describe("Configured target Mac ID (defaults to config.defaultTarget)"),
+    },
+    async ({ target }) => {
+      const { config, exec, policy } = guard("observe", "mac_status", target);
+      const [health, keychain, filevault, prompts] = await Promise.all([
+        inspectMacHealth(exec),
+        getKeychainStatus(exec).catch((e) => ({ error: String(e) })),
+        getFileVaultStatus(exec).catch((e) => ({ error: String(e) })),
+        inspectActivePrompts(exec).catch((e) => ({ error: String(e) })),
+      ]);
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(
+              {
+                target: exec.target.id,
+                policyMode: config.policyMode,
+                killSwitchActive: policy.isKilled(),
+                activeLeases: policy.listActiveLeases(),
+                health,
+                keychain,
+                filevault,
+                prompts,
+              },
+              null,
+              2,
+            ),
+          },
+        ],
+      };
+    },
+  );
+
+  // 2. mac_screenshot
+  server.tool(
+    "mac_screenshot",
+    "Capture the macOS display as PNG via native Screen Sharing RFB (works at LoginWindow, Lock Screen, and when pboard is hung) or ScreenCaptureKit, plus detected protected prompts.",
+    {
+      target: z.string().optional(),
+      preferScreenCaptureKit: z
+        .boolean()
+        .optional()
+        .describe("Use ScreenCaptureKit via nokvm-macos helper when available instead of RFB"),
+    },
+    async ({ target, preferScreenCaptureKit }) => {
+      const { exec } = guard("observe", "mac_screenshot", target, {
+        preferScreenCaptureKit: Boolean(preferScreenCaptureKit),
+      });
+      const [capture, prompts] = await Promise.all([
+        captureScreenshot(exec, Boolean(preferScreenCaptureKit)),
+        inspectActivePrompts(exec).catch(() => null),
+      ]);
+
+      return {
+        content: [
+          {
+            type: "image",
+            data: capture.pngBase64,
+            mimeType: "image/png",
+          },
+          {
+            type: "text",
+            text: JSON.stringify(
+              {
+                backendUsed: capture.backendUsed,
+                width: capture.width,
+                height: capture.height,
+                desktopName: capture.desktopName,
+                prompts,
+              },
+              null,
+              2,
+            ),
+          },
+        ],
+      };
+    },
+  );
+
+  // 3. mac_inspect_prompts
+  server.tool(
+    "mac_inspect_prompts",
+    "Detect active macOS protected prompts (SecurityAgent, TCC CoreServicesUIAgent, Keychain dialogs, System Settings privacy sheets, LoginWindow) and return button coordinates when readable.",
+    {
+      target: z.string().optional(),
+    },
+    async ({ target }) => {
+      const { exec } = guard("observe", "mac_inspect_prompts", target);
+      const result = await inspectActivePrompts(exec);
+      return {
+        content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+      };
+    },
+  );
+
+  // 4. mac_click
+  server.tool(
+    "mac_click",
+    "Click at (x, y) on the macOS screen using RFB (screensharingd), DriverKit VirtualHID (Karabiner), or CGEvent. Automatically requires elevated owner authorization if a protected macOS prompt is active.",
+    {
+      target: z.string().optional(),
+      x: z.number().describe("Horizontal pixel coordinate"),
+      y: z.number().describe("Vertical pixel coordinate"),
+      button: z.enum(["left", "middle", "right"]).optional(),
+      clickCount: z.number().int().min(1).max(3).optional(),
+      backend: BackendTypeSchema.optional(),
+      isProtectedPrompt: z
+        .boolean()
+        .optional()
+        .describe("Set true when clicking a macOS TCC, Keychain, SecurityAgent, or System Settings security prompt"),
+    },
+    async ({ target, x, y, button, clickCount, backend, isProtectedPrompt }) => {
+      const config = getConfig();
+      const targetCfg = resolveTarget(config, target);
+      const probeExec = new TargetExecutor(targetCfg);
+      const detected = isProtectedPrompt
+        ? true
+        : (await inspectActivePrompts(probeExec).catch(() => ({ hasProtectedPrompt: false })))
+            .hasProtectedPrompt;
+
+      const cap: Capability = detected ? "protected-prompt" : "input";
+      const { exec } = guard(cap, "mac_click", target, {
+        x,
+        y,
+        button: button ?? "left",
+        clickCount: clickCount ?? 1,
+        backend: backend ?? "auto",
+        protectedContext: detected,
+      });
+
+      const res = await performClick(exec, {
+        x,
+        y,
+        button,
+        clickCount,
+        backend,
+        isProtectedContext: detected,
+      });
+
+      return {
+        content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
+      };
+    },
+  );
+
+  // 5. mac_move
+  server.tool(
+    "mac_move",
+    "Move the macOS cursor to (x, y).",
+    {
+      target: z.string().optional(),
+      x: z.number(),
+      y: z.number(),
+      backend: BackendTypeSchema.optional(),
+    },
+    async ({ target, x, y, backend }) => {
+      const { exec } = guard("input", "mac_move", target, { x, y, backend });
+      const res = await performMove(exec, { x, y, backend });
+      return {
+        content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
+      };
+    },
+  );
+
+  // 6. mac_scroll
+  server.tool(
+    "mac_scroll",
+    "Scroll at (x, y) on the macOS screen (negative deltaY scrolls up, positive scrolls down).",
+    {
+      target: z.string().optional(),
+      x: z.number(),
+      y: z.number(),
+      deltaY: z.number().int(),
+      backend: BackendTypeSchema.optional(),
+    },
+    async ({ target, x, y, deltaY, backend }) => {
+      const { exec } = guard("input", "mac_scroll", target, { x, y, deltaY, backend });
+      const res = await performScroll(exec, { x, y, deltaY, backend });
+      return {
+        content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
+      };
+    },
+  );
+
+  // 7. mac_type
+  server.tool(
+    "mac_type",
+    "Type non-secret text into the focused macOS UI element. Never pass passwords here; use mac_unlock_session or mac_keychain_unlock for owner-brokered credentials.",
+    {
+      target: z.string().optional(),
+      text: z.string(),
+      pressEnter: z.boolean().optional(),
+      backend: BackendTypeSchema.optional(),
+      isProtectedPrompt: z.boolean().optional(),
+    },
+    async ({ target, text, pressEnter, backend, isProtectedPrompt }) => {
+      const cap: Capability = isProtectedPrompt ? "protected-prompt" : "input";
+      const { exec } = guard(cap, "mac_type", target, {
+        length: text.length,
+        pressEnter: Boolean(pressEnter),
+        backend: backend ?? "auto",
+      });
+      const res = await performTypeText(exec, {
+        text,
+        pressEnter,
+        backend,
+        isProtectedContext: Boolean(isProtectedPrompt),
+      });
+      return {
+        content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
+      };
+    },
+  );
+
+  // 8. mac_key
+  server.tool(
+    "mac_key",
+    "Send a macOS key or shortcut (e.g., 'return', 'escape', 'tab', 'cmd+space', 'cmd+w').",
+    {
+      target: z.string().optional(),
+      shortcut: z.string().describe("Key or chord separated by +, e.g. 'return', 'escape', 'cmd+space'"),
+      backend: BackendTypeSchema.optional(),
+      isProtectedPrompt: z.boolean().optional(),
+    },
+    async ({ target, shortcut, backend, isProtectedPrompt }) => {
+      const cap: Capability = isProtectedPrompt ? "protected-prompt" : "input";
+      const { exec } = guard(cap, "mac_key", target, { shortcut, backend });
+      const res = await performKeyShortcut(exec, {
+        shortcut,
+        backend,
+        isProtectedContext: Boolean(isProtectedPrompt),
+      });
+      return {
+        content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
+      };
+    },
+  );
+
+  // 9. mac_unlock_session (Zero-Exposure Secret Broker!)
+  server.tool(
+    "mac_unlock_session",
+    "Unlock the macOS Lock Screen, LoginWindow, or an active SecurityAgent password dialog using the owner-brokered password. The password never enters the model context or logs.",
+    {
+      target: z.string().optional(),
+      wakeDisplay: z.boolean().optional(),
+      backend: BackendTypeSchema.optional(),
+    },
+    async ({ target, wakeDisplay, backend }) => {
+      const { exec } = guard("unlock-session", "mac_unlock_session", target, {
+        wakeDisplay: wakeDisplay ?? true,
+        backend: backend ?? "auto",
+      });
+      const res = await performBrokeredUnlock(exec, { wakeDisplay, backend });
+      return {
+        content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
+      };
+    },
+  );
+
+  // 10. mac_keychain_unlock
+  server.tool(
+    "mac_keychain_unlock",
+    "Unlock macOS login.keychain-db using the owner-brokered password without exposing it to the agent, and optionally harden settings to stop disconnects and codesign from locking or prompting.",
+    {
+      target: z.string().optional(),
+      harden: z
+        .boolean()
+        .optional()
+        .describe("Disable sleep/idle auto-lock on login.keychain-db"),
+      configurePartitionList: z
+        .boolean()
+        .optional()
+        .describe("Configure apple-tool:,apple:,codesign: partition list to stop codesign Keychain prompts"),
+    },
+    async ({ target, harden, configurePartitionList }) => {
+      const { exec } = guard("keychain", "mac_keychain_unlock", target, {
+        harden: Boolean(harden),
+        configurePartitionList: Boolean(configurePartitionList),
+      });
+      const unlocked = await unlockKeychain(exec);
+      const hardened = harden
+        ? await hardenHeadlessKeychain(exec, { configurePartitionList })
+        : null;
+      const status = await getKeychainStatus(exec);
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({ unlocked, hardened, status }, null, 2),
+          },
+        ],
+      };
+    },
+  );
+
+  // 11. mac_filevault_unlock
+  server.tool(
+    "mac_filevault_unlock",
+    "Unlock a FileVault-locked Apple Silicon Mac running macOS 26+ (Tahoe) over native pre-boot SSH, or perform an authenticated reboot (fdesetup authrestart) on macOS 13-27.",
+    {
+      target: z.string().optional(),
+      action: z.enum(["status", "preboot-unlock", "authrestart"]),
+      delayMinutes: z.number().int().min(0).max(60).optional(),
+    },
+    async ({ target, action, delayMinutes }) => {
+      if (action === "status") {
+        const { exec } = guard("observe", "mac_filevault_status", target);
+        const status = await getFileVaultStatus(exec);
+        return {
+          content: [{ type: "text", text: JSON.stringify(status, null, 2) }],
+        };
+      }
+
+      const { exec } = guard("filevault", `mac_filevault_${action}`, target, {
+        action,
+        delayMinutes,
+      });
+
+      if (action === "preboot-unlock") {
+        const res = await unlockPrebootFileVaultOverSsh(exec.target);
+        return {
+          content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
+        };
+      }
+
+      const res = await triggerAuthenticatedReboot(exec, delayMinutes ?? 0);
+      return {
+        content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
+      };
+    },
+  );
+
+  // 12. mac_recover_services
+  server.tool(
+    "mac_recover_services",
+    "Heal hung macOS remote-control services without rebooting: restarts stuck pboard (clipboard daemon), optionally restarts screensharingd, sets RestoreMachineState=NO to stop disconnect locks, and starts caffeinate.",
+    {
+      target: z.string().optional(),
+      restartPboard: z.boolean().optional(),
+      restartScreenSharing: z.boolean().optional(),
+      disableRestoreMachineState: z.boolean().optional(),
+      keepAwakeSeconds: z.number().int().min(0).max(86400).optional(),
+    },
+    async ({
+      target,
+      restartPboard,
+      restartScreenSharing,
+      disableRestoreMachineState,
+      keepAwakeSeconds,
+    }) => {
+      const { exec } = guard("service-recovery", "mac_recover_services", target, {
+        restartPboard,
+        restartScreenSharing,
+        disableRestoreMachineState,
+        keepAwakeSeconds,
+      });
+      const res = await recoverMacServices(exec, {
+        restartPboard,
+        restartScreenSharing,
+        disableRestoreMachineState,
+        keepAwakeSeconds,
+      });
+      return {
+        content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
+      };
+    },
+  );
+
+  // 13. mac_virtual_display
+  server.tool(
+    "mac_virtual_display",
+    "Inspect, start, or stop a persistent headless CGVirtualDisplay via nokvm-macos (eliminating physical HDMI dummy plugs and display-collapse locks).",
+    {
+      target: z.string().optional(),
+      action: z.enum(["status", "start", "stop"]),
+      width: z.number().int().min(800).max(5120).optional(),
+      height: z.number().int().min(600).max(2880).optional(),
+      hiDpi: z.boolean().optional(),
+    },
+    async ({ target, action, width, height, hiDpi }) => {
+      const cap: Capability = action === "status" ? "observe" : "virtual-display";
+      const { exec } = guard(cap, `mac_virtual_display_${action}`, target, {
+        action,
+        width,
+        height,
+        hiDpi,
+      });
+      const res = await manageVirtualDisplay(exec, action, { width, height, hiDpi });
+      return {
+        content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
+      };
+    },
+  );
+
+  // 14. mac_verify_prompts
+  server.tool(
+    "mac_verify_prompts",
+    "Run the empirical macOS verification harness on the target Mac across RFB, DriverKit HID, and CGEvent backends and write a Markdown + JSON evidence report.",
+    {
+      target: z.string().optional(),
+      outputDir: z.string().optional(),
+      includeDestructive: z
+        .boolean()
+        .optional()
+        .describe("Include lock-screen suspend + brokered unlock test"),
+      scenarioIds: z.array(z.string()).optional(),
+    },
+    async ({ target, outputDir, includeDestructive, scenarioIds }) => {
+      const { exec } = guard("protected-prompt", "mac_verify_prompts", target, {
+        includeDestructive: Boolean(includeDestructive),
+        scenarioIds,
+      });
+      const outDir = outputDir ?? `./verify-reports/${exec.target.id}-${Date.now()}`;
+      const { report, jsonPath, markdownPath } = await runMacVerificationSuite(exec, {
+        outputDir: outDir,
+        includeDestructive,
+        scenarioIds,
+      });
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({ jsonPath, markdownPath, report }, null, 2),
+          },
+        ],
+      };
+    },
+  );
+
+  return server;
+}
+
+export async function startStdioMcpServer(): Promise<void> {
+  const server = createNoKvmMcpServer();
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+}

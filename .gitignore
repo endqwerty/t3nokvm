@@ -1,0 +1,12 @@
+node_modules/
+dist/
+coverage/
+.DS_Store
+*.log
+*.png
+!assets/*.png
+.env
+.env.*
+native/macos-helper/.build/
+native/macos-vhid/build/
+verify-reports/
