@@ -1,6 +1,6 @@
 {
   "name": "t3nokvm",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Software-based alternative to hardware KVMs for macOS AI agents with native T3 Code MCP integration.",
   "license": "MIT",
   "type": "module",

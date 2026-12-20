@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync } from "node:fs";
+import { appendFileSync, lstatSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 
 export interface AuditEvent {
@@ -13,34 +13,53 @@ export interface AuditEvent {
   metadata?: Record<string, unknown>;
 }
 
-const SENSITIVE_KEY_PATTERN = /(pass(word|phrase)?|secret|token|credential|auth|key)/i;
+const SENSITIVE_KEY_PATTERN = /(pass(word|phrase)?|secret|token|credential|auth|key|cookie|otp|session)/i;
+
+function collectSecrets(knownSecrets: string[] = [], extraSecrets: string[] = []): string[] {
+  const combined = [...knownSecrets, ...extraSecrets].filter(
+    (secret) => typeof secret === "string" && secret.length >= 3,
+  );
+  return Array.from(new Set(combined));
+}
+
+function sanitizeString(value: string, secrets: string[]): string {
+  let out = value.replace(/[\r\n]+/g, "");
+  for (const secret of secrets) {
+    out = out.split(secret).join("[REDACTED]");
+  }
+  return out;
+}
+
+function redactValue(value: unknown, secrets: string[]): unknown {
+  if (typeof value === "string") {
+    return sanitizeString(value, secrets);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => redactValue(item, secrets));
+  }
+  if (value && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(record)) {
+      if (SENSITIVE_KEY_PATTERN.test(k)) {
+        out[k] = "[REDACTED]";
+        continue;
+      }
+      out[k] = redactValue(v, secrets);
+    }
+    return out;
+  }
+  return value;
+}
 
 export function redactMetadata(
   input: Record<string, unknown> | undefined,
   knownSecrets: string[] = [],
+  extraSecrets: string[] = [],
 ): Record<string, unknown> | undefined {
   if (!input) return undefined;
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(input)) {
-    if (SENSITIVE_KEY_PATTERN.test(k)) {
-      out[k] = "[REDACTED]";
-      continue;
-    }
-    if (typeof v === "string") {
-      let sanitized = v;
-      for (const secret of knownSecrets) {
-        if (secret.length >= 3) {
-          sanitized = sanitized.split(secret).join("[REDACTED]");
-        }
-      }
-      out[k] = sanitized;
-    } else if (v && typeof v === "object" && !Array.isArray(v)) {
-      out[k] = redactMetadata(v as Record<string, unknown>, knownSecrets);
-    } else {
-      out[k] = v;
-    }
-  }
-  return out;
+  const secrets = collectSecrets(knownSecrets, extraSecrets);
+  return redactValue(input, secrets) as Record<string, unknown>;
 }
 
 export class AuditLogger {
@@ -49,13 +68,36 @@ export class AuditLogger {
   record(
     event: Omit<AuditEvent, "timestamp">,
     knownSecrets: string[] = [],
+    extraSecrets: string[] = [],
   ): AuditEvent {
+    const secrets = collectSecrets(knownSecrets, extraSecrets);
     const entry: AuditEvent = {
       timestamp: new Date().toISOString(),
-      ...event,
-      metadata: redactMetadata(event.metadata, knownSecrets),
+      actor: sanitizeString(event.actor, secrets),
+      target: sanitizeString(event.target, secrets),
+      action: sanitizeString(event.action, secrets),
+      capability: sanitizeString(event.capability, secrets),
+      decision: event.decision,
+      reason: event.reason === undefined ? undefined : sanitizeString(event.reason, secrets),
+      backend: event.backend === undefined ? undefined : sanitizeString(event.backend, secrets),
+      metadata: redactMetadata(event.metadata, knownSecrets, extraSecrets),
     };
+
     mkdirSync(dirname(this.filePath), { recursive: true });
+    try {
+      const stat = lstatSync(this.filePath);
+      if (stat.isSymbolicLink()) {
+        throw new Error(`Refusing to append audit log through symlink: ${this.filePath}`);
+      }
+      if (!stat.isFile()) {
+        throw new Error(`Refusing to append audit log to non-regular file: ${this.filePath}`);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+        throw err;
+      }
+    }
+
     appendFileSync(this.filePath, JSON.stringify(entry) + "\n", {
       mode: 0o600,
     });
