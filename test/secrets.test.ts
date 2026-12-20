@@ -6,18 +6,18 @@ import { resolveSecret } from "../src/security/secrets.js";
 
 const dirs: string[] = [];
 afterEach(() => {
-  delete process.env["NOKVM_TEST_SECRET"];
+  delete process.env["T3NOKVM_TEST_SECRET"];
   while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
 });
 
 describe("Zero-exposure secret broker", () => {
   it("resolves env and file secrets cleanly", () => {
-    process.env["NOKVM_TEST_SECRET"] = "env-pass-42";
+    process.env["T3NOKVM_TEST_SECRET"] = "env-pass-42";
     expect(
-      resolveSecret({ source: "env", varName: "NOKVM_TEST_SECRET" }, "test"),
+      resolveSecret({ source: "env", varName: "T3NOKVM_TEST_SECRET" }, "test"),
     ).toBe("env-pass-42");
 
-    const dir = mkdtempSync(join(tmpdir(), "nokvm-sec-"));
+    const dir = mkdtempSync(join(tmpdir(), "t3nokvm-sec-"));
     dirs.push(dir);
     const p = join(dir, "pw.txt");
     writeFileSync(p, "file-pass-99\r\n");

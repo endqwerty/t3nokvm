@@ -2,7 +2,7 @@
 import { writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
-  NoKVMConfigSchema,
+  T3NoKVMConfigSchema,
   PolicyModeSchema,
   type PolicyMode,
   type TargetConfig,
@@ -64,29 +64,29 @@ function parseFlags(args: string[]): { positional: string[]; flags: Map<string, 
 }
 
 function printHelp(): void {
-  console.log(`nokvm - Software-first macOS KVM & Control Plane for AI Agents (T3 Code MCP)
+  console.log(`t3nokvm - Software-first macOS KVM & Control Plane for AI Agents (T3 Code MCP)
 
 Usage:
-  nokvm mcp                                Start stdio MCP server for T3 Code
-  nokvm ui [--target <id>] [--host <ip>] [--port <n>]
+  t3nokvm mcp                                Start stdio MCP server for T3 Code
+  t3nokvm ui [--target <id>] [--host <ip>] [--port <n>]
                                            Start live Web KVM + Owner Approval Console (for T3 Code preview or phone)
-  nokvm init [--target <id>] [--host <ip>] [--user <macuser>] [--policy <mode>]
-                                           Create or update ~/.config/nokvm/config.json
-  nokvm doctor [--target <id>]             Check macOS RFB, pboard, Keychain, FileVault, DriverKit
-  nokvm grant [--target <id>] [--cap <cap|all>] [--minutes <n>] [--reason <text>]
+  t3nokvm init [--target <id>] [--host <ip>] [--user <macuser>] [--policy <mode>]
+                                           Create or update ~/.config/t3nokvm/config.json
+  t3nokvm doctor [--target <id>]             Check macOS RFB, pboard, Keychain, FileVault, DriverKit
+  t3nokvm grant [--target <id>] [--cap <cap|all>] [--minutes <n>] [--reason <text>]
                                            Grant a time-boxed owner authorization lease
-  nokvm revoke                             Revoke all active owner leases
-  nokvm kill [--reason <text>]             Engage instant local kill switch (blocks all agent control)
-  nokvm unkill                             Disengage local kill switch
-  nokvm screenshot [--target <id>] [--out <file.png>]
+  t3nokvm revoke                             Revoke all active owner leases
+  t3nokvm kill [--reason <text>]             Engage instant local kill switch (blocks all agent control)
+  t3nokvm unkill                             Disengage local kill switch
+  t3nokvm screenshot [--target <id>] [--out <file.png>]
                                            Capture macOS screen over RFB (works at Lock Screen)
-  nokvm recover [--target <id>] [--screensharing] [--restore-state]
+  t3nokvm recover [--target <id>] [--screensharing] [--restore-state]
                                            Heal hung pboard / Screen Sharing without rebooting
-  nokvm unlock-filevault [--target <id>]   Unlock macOS 26+ Apple Silicon FileVault over pre-boot SSH
-  nokvm verify [--target <id>] [--out <dir>] [--include-destructive]
+  t3nokvm unlock-filevault [--target <id>]   Unlock macOS 26+ Apple Silicon FileVault over pre-boot SSH
+  t3nokvm verify [--target <id>] [--out <dir>] [--include-destructive]
                                            Run empirical macOS prompt & capability verification suite
-  nokvm scenarios                          List all verification scenarios
-  nokvm print-t3-config                    Print T3 Code MCP server registration payload
+  t3nokvm scenarios                          List all verification scenarios
+  t3nokvm print-t3-config                    Print T3 Code MCP server registration payload
 `);
 }
 
@@ -110,7 +110,7 @@ async function main(): Promise<void> {
       host: flags.get("host") ?? "127.0.0.1",
       port: Number.parseInt(flags.get("port") ?? "4777", 10),
     });
-    console.log(`nokvm Web KVM & Owner Approval Console running at ${ui.url}`);
+    console.log(`t3nokvm Web KVM & Owner Approval Console running at ${ui.url}`);
     console.log("Open this URL in T3 Code's preview browser panel or a local browser. Press Ctrl+C to stop.");
     await new Promise(() => {});
   }
@@ -124,15 +124,15 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "print-t3-config") {
-    const cliPath = resolve(process.argv[1] ?? "nokvm");
+    const cliPath = resolve(process.argv[1] ?? "t3nokvm");
     const payload = {
-      name: "nokvm",
+      name: "t3nokvm",
       server: {
         enabled: true,
         command: "node",
         args: [cliPath, "mcp"],
         env: {
-          NOKVM_MAC_PASSWORD: "${NOKVM_MAC_PASSWORD}",
+          T3NOKVM_MAC_PASSWORD: "${T3NOKVM_MAC_PASSWORD}",
         },
       },
     };
@@ -149,7 +149,7 @@ async function main(): Promise<void> {
     const policyMode = PolicyModeSchema.parse(
       flags.get("policy") ?? existing.policyMode ?? "owner-approved",
     ) as PolicyMode;
-    const passwordEnv = flags.get("password-env") ?? "NOKVM_MAC_PASSWORD";
+    const passwordEnv = flags.get("password-env") ?? "T3NOKVM_MAC_PASSWORD";
 
     const targetCfg: TargetConfig = {
       id: targetId,
@@ -167,7 +167,7 @@ async function main(): Promise<void> {
       preferredBackend: "auto",
     };
 
-    const next = NoKVMConfigSchema.parse({
+    const next = T3NoKVMConfigSchema.parse({
       ...existing,
       defaultTarget: targetId,
       policyMode,
@@ -177,7 +177,7 @@ async function main(): Promise<void> {
       },
     });
     saveConfig(next);
-    console.log(`Saved nokvm config to ${getConfigPath()}`);
+    console.log(`Saved t3nokvm config to ${getConfigPath()}`);
     console.log(`Default target: ${targetId} (${mode} -> ${host}), policyMode: ${policyMode}`);
     console.log(`Secret ref: env:${passwordEnv} (never exposed to LLM agents)`);
     return;
@@ -191,7 +191,7 @@ async function main(): Promise<void> {
   );
 
   if (cmd === "kill") {
-    policy.engageKillSwitch(flags.get("reason") ?? "Owner invoked `nokvm kill`");
+    policy.engageKillSwitch(flags.get("reason") ?? "Owner invoked `t3nokvm kill`");
     policy.revokeAllLeases();
     console.log(`Kill switch ENGAGED at ${getKillSwitchPath(config)}. All agent control blocked.`);
     return;
@@ -258,7 +258,7 @@ async function main(): Promise<void> {
 
   if (cmd === "screenshot") {
     const cap = await captureScreenshot(exec, flags.get("sck") === "true");
-    const outPath = flags.get("out") ?? `./nokvm-${target.id}.png`;
+    const outPath = flags.get("out") ?? `./t3nokvm-${target.id}.png`;
     writeFileSync(outPath, Buffer.from(cap.pngBase64, "base64"));
     console.log(
       `Saved ${cap.width}x${cap.height} screenshot (${cap.byteLength} bytes via ${cap.backendUsed}) to ${outPath}`,

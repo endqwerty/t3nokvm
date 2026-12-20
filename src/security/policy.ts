@@ -109,7 +109,7 @@ export class PolicyEngine {
     if (this.isKilled()) {
       return {
         allowed: false,
-        reason: `Kill switch is active (${this.killSwitchFile}). Run \`nokvm unkill\` locally as the owner to resume.`,
+        reason: `Kill switch is active (${this.killSwitchFile}). Run \`t3nokvm unkill\` locally as the owner to resume.`,
       };
     }
 
@@ -148,7 +148,7 @@ export class PolicyEngine {
       }
       return {
         allowed: false,
-        reason: `Capability "${capability}" requires an owner lease in "standard" mode. Run \`nokvm grant --target ${target} --cap ${capability} --minutes 15\` on the owner machine.`,
+        reason: `Capability "${capability}" requires an owner lease in "standard" mode. Run \`t3nokvm grant --target ${target} --cap ${capability} --minutes 15\` on the owner machine.`,
       };
     }
 
@@ -163,7 +163,7 @@ export class PolicyEngine {
     }
     return {
       allowed: false,
-      reason: `Policy mode is "owner-approved". Capability "${capability}" on "${target}" requires an active owner lease. Run \`nokvm grant --target ${target} --cap ${capability} --minutes 15\` locally.`,
+      reason: `Policy mode is "owner-approved". Capability "${capability}" on "${target}" requires an active owner lease. Run \`t3nokvm grant --target ${target} --cap ${capability} --minutes 15\` locally.`,
     };
   }
 

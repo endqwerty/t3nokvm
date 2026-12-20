@@ -18,8 +18,8 @@ export interface MacHealthReport {
 }
 
 export async function inspectMacHealth(exec: TargetExecutor): Promise<MacHealthReport> {
-  const helperPath = exec.target.macosHelperPath ?? "/usr/local/bin/nokvm-macos";
-  const vhidPath = exec.target.vhidHelperPath ?? "/usr/local/bin/nokvm-vhid";
+  const helperPath = exec.target.macosHelperPath ?? "/usr/local/bin/t3nokvm-macos";
+  const vhidPath = exec.target.vhidHelperPath ?? "/usr/local/bin/t3nokvm-vhid";
 
   const script = [
     'echo "HOST=$(scutil --get ComputerName 2>/dev/null || hostname)"',

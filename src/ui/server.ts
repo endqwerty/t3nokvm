@@ -76,7 +76,7 @@ function renderHtml(targetId: string): string {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>nokvm console · ${targetId}</title>
+  <title>t3nokvm console · ${targetId}</title>
   <style>
     :root {
       --bg: #0c0e12;
@@ -210,7 +210,7 @@ function renderHtml(targetId: string): string {
   <header>
     <div class="brand">
       <span id="statusDot" class="dot"></span>
-      <span>nokvm · ${targetId}</span>
+      <span>t3nokvm · ${targetId}</span>
       <span id="toast">Connecting...</span>
     </div>
     <div class="controls">
@@ -547,7 +547,7 @@ export async function startWebUiServer(options: StartUiOptions = {}): Promise<{
           target: target.id,
           durationSeconds: Math.round(minutes * 60),
           grantedBy: "owner-ui",
-          reason: "Granted from nokvm web console",
+          reason: "Granted from t3nokvm web console",
         });
         sendJson(res, 200, { ok: true, message: `Granted ${minutes}m lease (${lease.id})`, lease });
         return;
@@ -560,7 +560,7 @@ export async function startWebUiServer(options: StartUiOptions = {}): Promise<{
       }
 
       if (req.method === "POST" && url.pathname === "/api/kill") {
-        policy.engageKillSwitch("Owner engaged kill switch in nokvm web console");
+        policy.engageKillSwitch("Owner engaged kill switch in t3nokvm web console");
         policy.revokeAllLeases();
         sendJson(res, 200, { ok: true, message: "Kill switch ENGAGED. All agent control blocked." });
         return;

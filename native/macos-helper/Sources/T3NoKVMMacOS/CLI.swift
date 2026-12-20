@@ -14,11 +14,11 @@ func emitJSON<T: Encodable>(_ value: T) {
 }
 
 @main
-struct NoKVMMacOSMain {
+struct T3NoKVMMacOSMain {
     static func main() async {
         let args = Array(CommandLine.arguments.dropFirst())
         guard let cmd = args.first else {
-            fputs("Usage: nokvm-macos <screenshot|inspect-prompts|click|move|scroll|type|key|virtual-display|corehid-check>\n", stderr)
+            fputs("Usage: t3nokvm-macos <screenshot|inspect-prompts|click|move|scroll|type|key|virtual-display|corehid-check>\n", stderr)
             exit(1)
         }
 

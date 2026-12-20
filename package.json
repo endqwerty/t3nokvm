@@ -1,5 +1,5 @@
 {
-  "name": "nokvm",
+  "name": "t3nokvm",
   "version": "0.1.0",
   "description": "Software-based alternative to hardware KVMs for macOS AI agents with native T3 Code MCP integration.",
   "license": "MIT",
@@ -7,7 +7,7 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "bin": {
-    "nokvm": "./dist/cli.js"
+    "t3nokvm": "./dist/cli.js"
   },
   "files": [
     "dist",
@@ -42,7 +42,7 @@
   ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/omaribrahim6/nokvm.git"
+    "url": "https://github.com/omaribrahim6/t3nokvm.git"
   },
   "engines": {
     "node": ">=20.0.0"

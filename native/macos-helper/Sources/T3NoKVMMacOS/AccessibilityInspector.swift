@@ -49,7 +49,7 @@ enum AccessibilityInspector {
     static func inspect() -> PromptInspectionPayload {
         let options: CGWindowListOption = [.optionOnScreenOnly]
         guard let windowList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
-            return PromptInspectionPayload(source: "nokvm-macos-helper", hasProtectedPrompt: false, prompts: [])
+            return PromptInspectionPayload(source: "t3nokvm-macos-helper", hasProtectedPrompt: false, prompts: [])
         }
 
         var prompts: [DetectedPromptInfo] = []
@@ -118,7 +118,7 @@ enum AccessibilityInspector {
         }
 
         return PromptInspectionPayload(
-            source: "nokvm-macos-helper",
+            source: "t3nokvm-macos-helper",
             hasProtectedPrompt: !prompts.isEmpty,
             prompts: prompts
         )

@@ -1,4 +1,4 @@
-# Contributing to `nokvm`
+# Contributing to `t3nokvm`
 
 Contributions are welcome, especially empirical macOS verification reports across different macOS versions (Sonoma 14, Sequoia 15, Tahoe 26, Golden Gate 27) and Apple Silicon / Intel hardware.
 
@@ -25,8 +25,8 @@ swift build -c release
 Run the built-in verification suite on your Mac and attach the generated `report.md` and `report.json` (redacting hostnames if desired):
 
 ```bash
-nokvm doctor --target mac
-nokvm verify --target mac --out ./verify-reports/my-mac
+t3nokvm doctor --target mac
+t3nokvm verify --target mac --out ./verify-reports/my-mac
 ```
 
 Please include:

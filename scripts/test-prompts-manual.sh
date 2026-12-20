@@ -18,8 +18,8 @@ case "$PROMPT_TYPE" in
     ;;
   keychain)
     echo "Creating a temporary locked keychain item with strict ACL and reading it to trigger Keychain Access prompt..."
-    security add-generic-password -a "nokvm-test" -s "nokvm-prompt-probe" -w "probe-value" -U "$HOME/Library/Keychains/login.keychain-db" || true
-    security find-generic-password -a "nokvm-test" -s "nokvm-prompt-probe" -w "$HOME/Library/Keychains/login.keychain-db"
+    security add-generic-password -a "t3nokvm-test" -s "t3nokvm-prompt-probe" -w "probe-value" -U "$HOME/Library/Keychains/login.keychain-db" || true
+    security find-generic-password -a "t3nokvm-test" -s "t3nokvm-prompt-probe" -w "$HOME/Library/Keychains/login.keychain-db"
     ;;
   privacy-pane)
     echo "Opening System Settings > Privacy & Security > Accessibility..."

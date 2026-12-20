@@ -181,14 +181,14 @@ export async function runMacVerificationSuite(
 
     for (const backend of backendsToTest) {
       if (backend === "cgevent" && !health.macosHelperAvailable) {
-        trials.push({ backend, status: "skipped", evidence: "nokvm-macos helper not installed" });
+        trials.push({ backend, status: "skipped", evidence: "t3nokvm-macos helper not installed" });
         continue;
       }
       if (backend === "driverkit" && (!health.karabinerDriverActive || !health.vhidHelperAvailable)) {
         trials.push({
           backend,
           status: "skipped",
-          evidence: `Karabiner active=${health.karabinerDriverActive}, nokvm-vhid installed=${health.vhidHelperAvailable}`,
+          evidence: `Karabiner active=${health.karabinerDriverActive}, t3nokvm-vhid installed=${health.vhidHelperAvailable}`,
         });
         continue;
       }
@@ -196,7 +196,7 @@ export async function runMacVerificationSuite(
       try {
         // Spawn a benign SecurityAgent dialog in background (`osascript` admin prompt)
         await exec.execShell(
-          `nohup osascript -e 'do shell script "echo nokvm-probe" with administrator privileges' >/tmp/nokvm-sa-probe.log 2>&1 & sleep 1.5`,
+          `nohup osascript -e 'do shell script "echo t3nokvm-probe" with administrator privileges' >/tmp/t3nokvm-sa-probe.log 2>&1 & sleep 1.5`,
           { timeoutMs: 8000 },
         );
         const inspected = await inspectActivePrompts(exec);
@@ -240,7 +240,7 @@ export async function runMacVerificationSuite(
         const diff = pngDiffRatio(beforePng, Buffer.from(afterCap.pngBase64, "base64"));
 
         // Clean up any leftover probe process
-        await exec.execShell("pkill -f 'nokvm-probe' 2>/dev/null || true", { timeoutMs: 4000 });
+        await exec.execShell("pkill -f 't3nokvm-probe' 2>/dev/null || true", { timeoutMs: 4000 });
 
         trials.push({
           backend,
@@ -248,7 +248,7 @@ export async function runMacVerificationSuite(
           evidence: `SecurityAgent visible in RFB (${beforeCap.width}x${beforeCap.height}); method=${cancelBtn ? "click-cancel" : "escape"}; dismissed=${!stillOpen}; pixelDiff=${diff.toFixed(4)}`,
         });
       } catch (err) {
-        await exec.execShell("pkill -f 'nokvm-probe' 2>/dev/null || true", { timeoutMs: 4000 });
+        await exec.execShell("pkill -f 't3nokvm-probe' 2>/dev/null || true", { timeoutMs: 4000 });
         trials.push({ backend, status: "fail", evidence: String(err) });
       }
     }
@@ -353,7 +353,7 @@ export async function runMacVerificationSuite(
         title: "Persistent CGVirtualDisplay headless monitor",
         status: "skipped",
         durationMs: Date.now() - t0,
-        evidence: "nokvm-macos Swift helper not built/installed on target Mac yet.",
+        evidence: "t3nokvm-macos Swift helper not built/installed on target Mac yet.",
       });
     } else {
       try {
@@ -425,7 +425,7 @@ export async function runMacVerificationSuite(
 
 export function formatReportMarkdown(report: VerificationReport): string {
   const lines = [
-    `# nokvm macOS Verification Report`,
+    `# t3nokvm macOS Verification Report`,
     "",
     `- **Generated**: ${report.generatedAt}`,
     `- **Target**: \`${report.targetId}\` (${report.hostname})`,

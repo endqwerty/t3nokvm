@@ -3,26 +3,26 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { saveConfig } from "../src/config/store.js";
-import { NoKVMConfigSchema } from "../src/config/schema.js";
+import { T3NoKVMConfigSchema } from "../src/config/schema.js";
 import { startWebUiServer } from "../src/ui/server.js";
 
 const dirs: string[] = [];
-const prevConfigDir = process.env["NOKVM_CONFIG_DIR"];
+const prevConfigDir = process.env["T3NOKVM_CONFIG_DIR"];
 
 afterEach(() => {
-  if (prevConfigDir === undefined) delete process.env["NOKVM_CONFIG_DIR"];
-  else process.env["NOKVM_CONFIG_DIR"] = prevConfigDir;
+  if (prevConfigDir === undefined) delete process.env["T3NOKVM_CONFIG_DIR"];
+  else process.env["T3NOKVM_CONFIG_DIR"] = prevConfigDir;
   while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
 });
 
-describe("nokvm Web KVM & Owner Approval Console", () => {
+describe("t3nokvm Web KVM & Owner Approval Console", () => {
   it("serves console HTML and toggles owner leases and kill switch via HTTP API", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "nokvm-ui-"));
+    const dir = mkdtempSync(join(tmpdir(), "t3nokvm-ui-"));
     dirs.push(dir);
-    process.env["NOKVM_CONFIG_DIR"] = dir;
+    process.env["T3NOKVM_CONFIG_DIR"] = dir;
 
     saveConfig(
-      NoKVMConfigSchema.parse({
+      T3NoKVMConfigSchema.parse({
         defaultTarget: "mac",
         policyMode: "owner-approved",
         targets: {

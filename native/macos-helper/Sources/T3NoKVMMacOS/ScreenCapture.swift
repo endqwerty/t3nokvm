@@ -14,7 +14,7 @@ enum ScreenCaptureHelper {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         guard let display = content.displays.first else {
             throw NSError(
-                domain: "nokvm.screencapture",
+                domain: "t3nokvm.screencapture",
                 code: 1,
                 userInfo: [NSLocalizedDescriptionKey: "No active display found via ScreenCaptureKit. Start a virtual display or attach a monitor."]
             )
@@ -35,7 +35,7 @@ enum ScreenCaptureHelper {
         let rep = NSBitmapImageRep(cgImage: cgImage)
         guard let pngData = rep.representation(using: .png, properties: [:]) else {
             throw NSError(
-                domain: "nokvm.screencapture",
+                domain: "t3nokvm.screencapture",
                 code: 2,
                 userInfo: [NSLocalizedDescriptionKey: "Failed to encode ScreenCaptureKit frame as PNG."]
             )

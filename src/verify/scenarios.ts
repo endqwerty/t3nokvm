@@ -103,7 +103,7 @@ export const VERIFICATION_SCENARIOS: VerificationScenario[] = [
     title: "Persistent CGVirtualDisplay headless monitor",
     category: "headless-display",
     description:
-      "Starts nokvm-macos virtual-display, verifies macOS enumerates it via SPDisplaysDataType, captures via RFB, and verifies it persists across RFB disconnect.",
+      "Starts t3nokvm-macos virtual-display, verifies macOS enumerates it via SPDisplaysDataType, captures via RFB, and verifies it persists across RFB disconnect.",
     automated: true,
     requiresInteractiveMacSession: true,
   },

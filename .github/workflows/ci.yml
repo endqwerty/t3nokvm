@@ -27,9 +27,9 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - name: Build nokvm-macos Swift helper
+      - name: Build t3nokvm-macos Swift helper
         working-directory: native/macos-helper
         run: swift build -c release
-      - name: Smoke test nokvm-macos CLI
+      - name: Smoke test t3nokvm-macos CLI
         working-directory: native/macos-helper
-        run: .build/release/nokvm-macos corehid-check
+        run: .build/release/t3nokvm-macos corehid-check

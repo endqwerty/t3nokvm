@@ -2,17 +2,17 @@
 import PackageDescription
 
 let package = Package(
-    name: "nokvm-macos",
+    name: "t3nokvm-macos",
     platforms: [
         .macOS(.v14)
     ],
     products: [
-        .executable(name: "nokvm-macos", targets: ["NoKVMMacOS"])
+        .executable(name: "t3nokvm-macos", targets: ["T3NoKVMMacOS"])
     ],
     targets: [
         .executableTarget(
-            name: "NoKVMMacOS",
-            path: "Sources/NoKVMMacOS",
+            name: "T3NoKVMMacOS",
+            path: "Sources/T3NoKVMMacOS",
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("ApplicationServices"),

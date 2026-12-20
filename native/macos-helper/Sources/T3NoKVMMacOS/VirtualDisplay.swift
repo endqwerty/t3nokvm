@@ -14,14 +14,14 @@ enum VirtualDisplayHost {
             let displayClass = NSClassFromString("CGVirtualDisplay") as? NSObject.Type
         else {
             throw NSError(
-                domain: "nokvm.virtualdisplay",
+                domain: "t3nokvm.virtualdisplay",
                 code: 1,
                 userInfo: [NSLocalizedDescriptionKey: "CGVirtualDisplay runtime classes are unavailable on this macOS version."]
             )
         }
 
         let descriptor = descriptorClass.init()
-        descriptor.setValue("NoKVM Virtual Display", forKey: "name")
+        descriptor.setValue("T3NoKVM Virtual Display", forKey: "name")
         descriptor.setValue(UInt32(width * (hiDpi ? 2 : 1)), forKey: "maxPixelsWide")
         descriptor.setValue(UInt32(height * (hiDpi ? 2 : 1)), forKey: "maxPixelsHigh")
         descriptor.setValue(NSValue(size: NSSize(width: 527, height: 296)), forKey: "sizeInMillimeters")
@@ -33,7 +33,7 @@ enum VirtualDisplayHost {
         let initSel = NSSelectorFromString("initWithDescriptor:")
         guard displayClass.instancesRespond(to: initSel) else {
             throw NSError(
-                domain: "nokvm.virtualdisplay",
+                domain: "t3nokvm.virtualdisplay",
                 code: 2,
                 userInfo: [NSLocalizedDescriptionKey: "CGVirtualDisplay.initWithDescriptor: selector missing."]
             )
@@ -42,7 +42,7 @@ enum VirtualDisplayHost {
         let displayAlloc = displayClass.perform(NSSelectorFromString("alloc"))?.takeUnretainedValue() as? NSObject
         guard let display = displayAlloc?.perform(initSel, with: descriptor)?.takeUnretainedValue() as? NSObject else {
             throw NSError(
-                domain: "nokvm.virtualdisplay",
+                domain: "t3nokvm.virtualdisplay",
                 code: 3,
                 userInfo: [NSLocalizedDescriptionKey: "Failed to initialize CGVirtualDisplay. Ensure an active Aqua GUI session is logged in."]
             )

@@ -61,7 +61,7 @@ export const TargetConfigSchema = z.object({
 
 export type TargetConfig = z.infer<typeof TargetConfigSchema>;
 
-export const NoKVMConfigSchema = z.object({
+export const T3NoKVMConfigSchema = z.object({
   version: z.literal(1).default(1),
   defaultTarget: z.string().default("local"),
   policyMode: PolicyModeSchema.default("owner-approved"),
@@ -83,4 +83,4 @@ export const NoKVMConfigSchema = z.object({
   }),
 });
 
-export type NoKVMConfig = z.infer<typeof NoKVMConfigSchema>;
+export type T3NoKVMConfig = z.infer<typeof T3NoKVMConfigSchema>;

@@ -7,7 +7,7 @@ import { PolicyEngine } from "../src/security/policy.js";
 
 const tempDirs: string[] = [];
 function makeTempDir(): string {
-  const d = mkdtempSync(join(tmpdir(), "nokvm-policy-"));
+  const d = mkdtempSync(join(tmpdir(), "t3nokvm-policy-"));
   tempDirs.push(d);
   return d;
 }

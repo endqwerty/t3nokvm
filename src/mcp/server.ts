@@ -1,7 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { BackendTypeSchema, type NoKVMConfig } from "../config/schema.js";
+import { BackendTypeSchema, type T3NoKVMConfig } from "../config/schema.js";
 import {
   getAuditLogPath,
   getKillSwitchPath,
@@ -37,7 +37,7 @@ import { TargetExecutor } from "../transport/target.js";
 import { runMacVerificationSuite } from "../verify/runner.js";
 
 export interface CreateServerOptions {
-  config?: NoKVMConfig;
+  config?: T3NoKVMConfig;
   actor?: string;
 }
 
@@ -46,7 +46,7 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
   const actor = options.actor ?? "t3-code-agent";
 
   const server = new McpServer({
-    name: "nokvm",
+    name: "t3nokvm",
     version: "0.1.0",
   });
 
@@ -56,7 +56,7 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
     targetId: string | undefined,
     metadata?: Record<string, unknown>,
   ): {
-    config: NoKVMConfig;
+    config: T3NoKVMConfig;
     exec: TargetExecutor;
     audit: AuditLogger;
     policy: PolicyEngine;
@@ -146,7 +146,7 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
       preferScreenCaptureKit: z
         .boolean()
         .optional()
-        .describe("Use ScreenCaptureKit via nokvm-macos helper when available instead of RFB"),
+        .describe("Use ScreenCaptureKit via t3nokvm-macos helper when available instead of RFB"),
     },
     async ({ target, preferScreenCaptureKit }) => {
       const { exec } = guard("observe", "mac_screenshot", target, {
@@ -484,7 +484,7 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
   // 13. mac_virtual_display
   server.tool(
     "mac_virtual_display",
-    "Inspect, start, or stop a persistent headless CGVirtualDisplay via nokvm-macos (eliminating physical HDMI dummy plugs and display-collapse locks).",
+    "Inspect, start, or stop a persistent headless CGVirtualDisplay via t3nokvm-macos (eliminating physical HDMI dummy plugs and display-collapse locks).",
     {
       target: z.string().optional(),
       action: z.enum(["status", "start", "stop"]),

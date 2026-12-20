@@ -85,7 +85,7 @@ export async function resolveEffectiveBackend(
   // For protected contexts (TCC, Keychain, SecurityAgent, Lock Screen), prefer DriverKit
   // hardware HID if active+installed, otherwise native RFB (`screensharingd`).
   if (isProtectedContext) {
-    const vhidPath = exec.target.vhidHelperPath ?? "/usr/local/bin/nokvm-vhid";
+    const vhidPath = exec.target.vhidHelperPath ?? "/usr/local/bin/t3nokvm-vhid";
     const check = await exec.execShell(
       `if [ -x ${shellQuote(vhidPath)} ] && [ -S "/Library/Application Support/org.pqrs/tmp/rootonly/karabiner_virtual_hid_device_service.sock" ]; then echo DRIVERKIT; else echo RFB; fi`,
       { timeoutMs: 4000 },
@@ -102,7 +102,7 @@ export async function captureScreenshot(
   preferScreenCaptureKit = false,
 ): Promise<CaptureResult> {
   if (preferScreenCaptureKit) {
-    const helperPath = exec.target.macosHelperPath ?? "/usr/local/bin/nokvm-macos";
+    const helperPath = exec.target.macosHelperPath ?? "/usr/local/bin/t3nokvm-macos";
     const res = await exec.execShell(
       `if [ -x ${shellQuote(helperPath)} ]; then ${shellQuote(helperPath)} screenshot --base64; fi`,
       { timeoutMs: 12000 },
@@ -179,7 +179,7 @@ export async function performClick(
   }
 
   if (backend === "driverkit") {
-    const vhidPath = exec.target.vhidHelperPath ?? "/usr/local/bin/nokvm-vhid";
+    const vhidPath = exec.target.vhidHelperPath ?? "/usr/local/bin/t3nokvm-vhid";
     const res = await exec.execShell(
       `sudo -n ${shellQuote(vhidPath)} click --x ${Math.round(opts.x)} --y ${Math.round(opts.y)} --button ${button} --count ${clickCount}`,
       { timeoutMs: 10000 },
@@ -194,7 +194,7 @@ export async function performClick(
     };
   }
 
-  const helperPath = exec.target.macosHelperPath ?? "/usr/local/bin/nokvm-macos";
+  const helperPath = exec.target.macosHelperPath ?? "/usr/local/bin/t3nokvm-macos";
   const res = await exec.execShell(
     `${shellQuote(helperPath)} click --x ${Math.round(opts.x)} --y ${Math.round(opts.y)} --button ${button} --count ${clickCount}`,
     { timeoutMs: 10000 },
@@ -231,7 +231,7 @@ export async function performMove(
     };
   }
   if (backend === "driverkit") {
-    const vhidPath = exec.target.vhidHelperPath ?? "/usr/local/bin/nokvm-vhid";
+    const vhidPath = exec.target.vhidHelperPath ?? "/usr/local/bin/t3nokvm-vhid";
     const res = await exec.execShell(
       `sudo -n ${shellQuote(vhidPath)} move --x ${Math.round(opts.x)} --y ${Math.round(opts.y)}`,
       { timeoutMs: 10000 },
@@ -245,7 +245,7 @@ export async function performMove(
       details: `DriverKit VirtualHID move to (${opts.x}, ${opts.y})`,
     };
   }
-  const helperPath = exec.target.macosHelperPath ?? "/usr/local/bin/nokvm-macos";
+  const helperPath = exec.target.macosHelperPath ?? "/usr/local/bin/t3nokvm-macos";
   const res = await exec.execShell(
     `${shellQuote(helperPath)} move --x ${Math.round(opts.x)} --y ${Math.round(opts.y)}`,
     { timeoutMs: 10000 },
@@ -277,7 +277,7 @@ export async function performScroll(
       details: `RFB scroll deltaY=${opts.deltaY} at (${opts.x}, ${opts.y})`,
     };
   }
-  const helperPath = exec.target.macosHelperPath ?? "/usr/local/bin/nokvm-macos";
+  const helperPath = exec.target.macosHelperPath ?? "/usr/local/bin/t3nokvm-macos";
   const res = await exec.execShell(
     `${shellQuote(helperPath)} scroll --x ${Math.round(opts.x)} --y ${Math.round(opts.y)} --dy ${Math.round(opts.deltaY)}`,
     { timeoutMs: 10000 },
@@ -321,7 +321,7 @@ export async function performTypeText(
   }
 
   if (backend === "driverkit") {
-    const vhidPath = exec.target.vhidHelperPath ?? "/usr/local/bin/nokvm-vhid";
+    const vhidPath = exec.target.vhidHelperPath ?? "/usr/local/bin/t3nokvm-vhid";
     const enterFlag = opts.pressEnter ? " --enter" : "";
     const res = await exec.execShell(
       `sudo -n ${shellQuote(vhidPath)} type${enterFlag}`,
@@ -337,7 +337,7 @@ export async function performTypeText(
     };
   }
 
-  const helperPath = exec.target.macosHelperPath ?? "/usr/local/bin/nokvm-macos";
+  const helperPath = exec.target.macosHelperPath ?? "/usr/local/bin/t3nokvm-macos";
   const enterFlag = opts.pressEnter ? " --enter" : "";
   const res = await exec.execShell(
     `${shellQuote(helperPath)} type${enterFlag}`,
@@ -377,7 +377,7 @@ export async function performKeyShortcut(
     };
   }
   if (backend === "driverkit") {
-    const vhidPath = exec.target.vhidHelperPath ?? "/usr/local/bin/nokvm-vhid";
+    const vhidPath = exec.target.vhidHelperPath ?? "/usr/local/bin/t3nokvm-vhid";
     const res = await exec.execShell(
       `sudo -n ${shellQuote(vhidPath)} key ${shellQuote(opts.shortcut)}`,
       { timeoutMs: 10000 },
@@ -391,7 +391,7 @@ export async function performKeyShortcut(
       details: `DriverKit VirtualHID shortcut "${opts.shortcut}"`,
     };
   }
-  const helperPath = exec.target.macosHelperPath ?? "/usr/local/bin/nokvm-macos";
+  const helperPath = exec.target.macosHelperPath ?? "/usr/local/bin/t3nokvm-macos";
   const res = await exec.execShell(
     `${shellQuote(helperPath)} key ${shellQuote(opts.shortcut)}`,
     { timeoutMs: 10000 },
@@ -459,7 +459,7 @@ export async function performBrokeredUnlock(
   }
 
   if (backend === "driverkit") {
-    const vhidPath = exec.target.vhidHelperPath ?? "/usr/local/bin/nokvm-vhid";
+    const vhidPath = exec.target.vhidHelperPath ?? "/usr/local/bin/t3nokvm-vhid";
     const res = await exec.execShell(
       `sudo -n ${shellQuote(vhidPath)} type --enter`,
       { stdin: password, timeoutMs: 15000 },
@@ -497,10 +497,10 @@ export async function manageVirtualDisplay(
   action: "status" | "start" | "stop",
   opts: { width?: number; height?: number; hiDpi?: boolean } = {},
 ): Promise<{ ok: boolean; output: string }> {
-  const helperPath = exec.target.macosHelperPath ?? "/usr/local/bin/nokvm-macos";
+  const helperPath = exec.target.macosHelperPath ?? "/usr/local/bin/t3nokvm-macos";
   if (action === "status") {
     const res = await exec.execShell(
-      `pgrep -fl "nokvm-macos virtual-display" || true; system_profiler SPDisplaysDataType 2>/dev/null | grep -E "Display Type|Resolution|Main Display" || true`,
+      `pgrep -fl "t3nokvm-macos virtual-display" || true; system_profiler SPDisplaysDataType 2>/dev/null | grep -E "Display Type|Resolution|Main Display" || true`,
       { timeoutMs: 10000 },
     );
     return { ok: true, output: res.stdout.trim() || "No virtual display helper running." };
@@ -508,7 +508,7 @@ export async function manageVirtualDisplay(
 
   if (action === "stop") {
     const res = await exec.execShell(
-      `pkill -f "nokvm-macos virtual-display" 2>/dev/null || true; echo stopped`,
+      `pkill -f "t3nokvm-macos virtual-display" 2>/dev/null || true; echo stopped`,
       { timeoutMs: 6000 },
     );
     return { ok: true, output: res.stdout.trim() };
@@ -518,7 +518,7 @@ export async function manageVirtualDisplay(
   const h = opts.height ?? 1080;
   const hidpiFlag = opts.hiDpi === false ? "" : "--hidpi";
   const res = await exec.execShell(
-    `if [ ! -x ${shellQuote(helperPath)} ]; then echo "MISSING_HELPER"; exit 1; fi; nohup ${shellQuote(helperPath)} virtual-display --width ${w} --height ${h} ${hidpiFlag} >/tmp/nokvm-virtual-display.log 2>&1 & sleep 1; pgrep -fl "nokvm-macos virtual-display"`,
+    `if [ ! -x ${shellQuote(helperPath)} ]; then echo "MISSING_HELPER"; exit 1; fi; nohup ${shellQuote(helperPath)} virtual-display --width ${w} --height ${h} ${hidpiFlag} >/tmp/t3nokvm-virtual-display.log 2>&1 & sleep 1; pgrep -fl "t3nokvm-macos virtual-display"`,
     { timeoutMs: 10000 },
   );
   return {

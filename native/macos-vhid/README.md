@@ -1,6 +1,6 @@
-# `nokvm-vhid` (Optional DriverKit Hardware-Class Virtual HID Helper)
+# `t3nokvm-vhid` (Optional DriverKit Hardware-Class Virtual HID Helper)
 
-`nokvm-vhid` connects to the already-notarized, Public Domain [`Karabiner-DriverKit-VirtualHIDDevice`](https://github.com/pqrs-org/Karabiner-DriverKit-VirtualHIDDevice) system extension (`org.pqrs.Karabiner-DriverKit-VirtualHIDDevice`) to emit genuine hardware-recognized HID keyboard and pointing reports on macOS 13–27.
+`t3nokvm-vhid` connects to the already-notarized, Public Domain [`Karabiner-DriverKit-VirtualHIDDevice`](https://github.com/pqrs-org/Karabiner-DriverKit-VirtualHIDDevice) system extension (`org.pqrs.Karabiner-DriverKit-VirtualHIDDevice`) to emit genuine hardware-recognized HID keyboard and pointing reports on macOS 13–27.
 
 Unlike `CGEventPost`, events dispatched through a DriverKit `IOUserHIDEventService` are treated by macOS WindowServer as physical USB HID hardware.
 
@@ -16,10 +16,10 @@ Unlike `CGEventPost`, events dispatched through a DriverKit `IOUserHIDEventServi
    ```bash
    sudo '/Library/Application Support/org.pqrs/Karabiner-DriverKit-VirtualHIDDevice/Applications/Karabiner-VirtualHIDDevice-Daemon.app/Contents/MacOS/Karabiner-VirtualHIDDevice-Daemon'
    ```
-4. Build `nokvm-vhid`:
+4. Build `t3nokvm-vhid`:
    ```bash
    git clone --depth 1 --recursive https://github.com/pqrs-org/Karabiner-DriverKit-VirtualHIDDevice vendor/Karabiner-DriverKit-VirtualHIDDevice
    cmake -B build -DCMAKE_BUILD_TYPE=Release
    cmake --build build -j
-   sudo install -m 0755 build/nokvm-vhid /usr/local/bin/nokvm-vhid
+   sudo install -m 0755 build/t3nokvm-vhid /usr/local/bin/t3nokvm-vhid
    ```

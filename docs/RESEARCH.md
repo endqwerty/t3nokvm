@@ -22,14 +22,14 @@
 
 ### Every Use Case, Concern & Proposed Alternative from Replies & Quote Posts
 
-| Theme | Community Voices | Engineering Takeaway for `nokvm` |
+| Theme | Community Voices | Engineering Takeaway for `t3nokvm` |
 | --- | --- | --- |
 | **Protected macOS permission pop-ups** | `@pastagotsauce` ("spin around 180° 5–10 times a day to click Allow"), `@philipmassouh` ("auth popups not visible to screen recording utils") | Test & compare `CGEvent`, native RFB (`screensharingd`), and DriverKit VirtualHID (`Karabiner-DriverKit-VirtualHIDDevice`) empirically against every prompt type. |
 | **Localhost / self-VNC & software remote desktop** | `@DesignGears`, `@spaceMonster`, `@ashanksundaram`, `@archodeveloper` (AmpCode remote desktop), `@theramblingfool` (Parsec), `@andrew_r` (Jump Desktop), `@alexpsouthwell` (Codex lock/unlock) | Native `screensharingd` via Apple RFB Security Type 30 works over loopback (`127.0.0.1:5900`) OR SSH tunnel with zero extra hardware and binds to `loginwindow`. |
 | **Zero-exposure password brokering for Keychain** | `@just_some_dev` ("told my user password, never expose that back out, and use it for keychain") | Trusted local secret broker (`env` / `file` / Keychain / 1Password) feeds `security unlock-keychain`, `fdesetup authrestart -inputplist`, and RFB/HID unlock without ever passing secrets to the LLM. |
 | **Clipboard service (`pboard`) hangs** | `@theo`, `@Fanfulladev`, `@huesofbanter` (`killall pboard`) | Decouple RFB control loop from `ServerCutText`/`ClientCutText` AND provide one-call `mac_recover_services` to kill/relaunch hung `pboard` and `screensharingd`. |
-| **Headless virtual display / dummy plug** | `@imjudekim` ("double as a HDMI dummy plug at 4k120") | Persistent `CGVirtualDisplay` daemon in `nokvm-macos` eliminates physical HDMI dummy plugs and prevents display-collapse locks on disconnect. |
-| **Owner authorization, audit trail, kill switch** | `@DarahasMuggu` ("permission pop-up is the audit trail; who approves, and how fast"), `@yoshibuild` ("big physical off switch"), `@rKaidd` ("GL.iNet WiFi driver vuln; eggs in one basket"), `@BlazerLiu` / `@jamesperkins` / `@JacobJBurrell` | Default `owner-approved` policy with time-boxed leases (`nokvm grant`), instant kill switch (`nokvm kill`), secret-redacting JSONL audit trail, and optional `autonomous-lab` mode for dedicated boxes. |
+| **Headless virtual display / dummy plug** | `@imjudekim` ("double as a HDMI dummy plug at 4k120") | Persistent `CGVirtualDisplay` daemon in `t3nokvm-macos` eliminates physical HDMI dummy plugs and prevents display-collapse locks on disconnect. |
+| **Owner authorization, audit trail, kill switch** | `@DarahasMuggu` ("permission pop-up is the audit trail; who approves, and how fast"), `@yoshibuild` ("big physical off switch"), `@rKaidd` ("GL.iNet WiFi driver vuln; eggs in one basket"), `@BlazerLiu` / `@jamesperkins` / `@JacobJBurrell` | Default `owner-approved` policy with time-boxed leases (`t3nokvm grant`), instant kill switch (`t3nokvm kill`), secret-redacting JSONL audit trail, and optional `autonomous-lab` mode for dedicated boxes. |
 | **Tailscale & multi-machine control** | `@TheNotARubicon`, `@kay__gg`, `@C_Frank_96`, `@qingchenyuu` | First-class multi-target config supporting local loopback, LAN, SSH tunnels, and Tailscale IPs from Windows/Linux/macOS T3 Code hosts. |
 | **Hardware alternatives cited** | GL.iNet Comet Q (`jclay/comet-q-hevc`), JetKVM / JetKVM Mini (with MCP: `@viper_fx`, `@anantn`), NanoKVM, PiKVM, ESP-KVM (`espkvm/espkvm`), UniFi KVM, `@alexpsouthwell` (USB-C KM without video), `@ccheever` (physical power button) | Hardware remains strictly necessary only for hard power-cycling frozen kernels, macOS Recovery/DFU OS flashing, and cold-boot FileVault on macOS < 26 or networkless hosts. |
 
@@ -52,12 +52,12 @@
    - Events carry synthetic flags (`isSynthesized`) and are historically dropped or rejected by macOS on hardened security dialogs (`SecurityAgent`, Keychain Access prompts, System Settings privacy toggles).
 2. **`CoreHID` (`HIDVirtualDevice`, macOS 15+ Sequoia)**:
    - First-party Apple Swift framework capable of emitting virtual HID reports from user space.
-   - **Blocker for arbitrary open-source builds**: Requires Apple's closed, restricted entitlement `com.apple.developer.hid.virtual.device` provisioned on an Apple-approved App ID. Without it, `HIDVirtualDevice(properties:)` returns `nil`. `nokvm-macos corehid-check` probes this transparently.
+   - **Blocker for arbitrary open-source builds**: Requires Apple's closed, restricted entitlement `com.apple.developer.hid.virtual.device` provisioned on an Apple-approved App ID. Without it, `HIDVirtualDevice(properties:)` returns `nil`. `t3nokvm-macos corehid-check` probes this transparently.
 3. **DriverKit Virtual HID (`pqrs-org/Karabiner-DriverKit-VirtualHIDDevice`)**:
    - Public Domain, already **signed and notarized** by `pqrs.org`, supporting **macOS 13 Ventura through macOS 27 Golden Gate** (Apple Silicon & Intel).
    - Registers real virtual HID keyboard and pointing devices via DriverKit (`IOUserHIDEventService`) recognized by macOS identically to physical USB hardware.
    - Exposes a root-only Unix domain socket (`/Library/Application Support/org.pqrs/tmp/rootonly/karabiner_virtual_hid_device_service.sock`) with a header-only C++23 client library.
-   - `nokvm-vhid` wraps this with closed-loop hardware relative pointer positioning (never touching `CGEventPost`) so protected prompts can be empirically compared against `rfb` and `cgevent`.
+   - `t3nokvm-vhid` wraps this with closed-loop hardware relative pointer positioning (never touching `CGEventPost`) so protected prompts can be empirically compared against `rfb` and `cgevent`.
 
 ### 2.3 FileVault Unlock Over SSH
 1. **macOS 26 (Tahoe) and later on Apple Silicon: Native Pre-Boot SSH FileVault Unlock (`man apple_ssh_and_filevault`)**:
@@ -70,14 +70,14 @@
 
 ### 2.4 Keychain Lifecycle Management
 - SSH sessions enter a separate `securityd` session context where `login.keychain-db` appears locked, and `codesign`/Xcode trigger modal prompts if key partition lists omit `apple-tool:,apple:,codesign:`.
-- `nokvm` solves this at the root using:
+- `t3nokvm` solves this at the root using:
   - `security unlock-keychain` driven via brokered stdin (never argv or LLM context)
   - `security set-keychain-settings` (no `-u/-l/-t` flags) to remove sleep/idle auto-lock
   - `security set-key-partition-list -S apple-tool:,apple:,codesign:` to eliminate signing modals
 
 ### 2.5 ScreenCaptureKit & Persistent Virtual Displays (`CGVirtualDisplay`)
 - **ScreenCaptureKit (`SCScreenshotManager`)** provides fast captures in an active Aqua session with Screen Recording TCC permission, and `CGWindowListCopyWindowInfo` + `AXUIElement` detect active `SecurityAgent` / `CoreServicesUIAgent` / Keychain dialogs and their button coordinates.
-- **`CGVirtualDisplay`** (used by open-source DeskPad and BetterDisplay) creates a persistent headless display without an HDMI dummy plug. Because it requires an active Aqua session, `nokvm` pairs it with `RestoreMachineState=NO` so disconnecting RFB never tears down the display or locks the desktop.
+- **`CGVirtualDisplay`** (used by open-source DeskPad and BetterDisplay) creates a persistent headless display without an HDMI dummy plug. Because it requires an active Aqua session, `t3nokvm` pairs it with `RestoreMachineState=NO` so disconnecting RFB never tears down the display or locks the desktop.
 
 ### 2.6 Existing Open-Source Remote Desktop Tools Evaluated
 - **RustDesk / Sunshine**: Great low-latency streaming once logged in, but run in user-session context (struggle at `loginwindow` pre-login, require `.app` bundle TCC Screen Recording + Accessibility setup, and still rely on `CGEvent` for input).

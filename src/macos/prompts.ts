@@ -25,7 +25,7 @@ export interface DetectedPrompt {
 }
 
 export interface PromptInspectionResult {
-  source: "nokvm-macos-helper" | "quartz-window-list";
+  source: "t3nokvm-macos-helper" | "quartz-window-list";
   hasProtectedPrompt: boolean;
   prompts: DetectedPrompt[];
 }
@@ -45,9 +45,9 @@ const PROTECTED_OWNERS: Record<string, DetectedPrompt["kind"]> = {
 export async function inspectActivePrompts(
   exec: TargetExecutor,
 ): Promise<PromptInspectionResult> {
-  const helperPath = exec.target.macosHelperPath ?? "/usr/local/bin/nokvm-macos";
+  const helperPath = exec.target.macosHelperPath ?? "/usr/local/bin/t3nokvm-macos";
 
-  // 1. Prefer native Swift helper (`nokvm-macos inspect-prompts`) if installed (includes AXUIElement buttons)
+  // 1. Prefer native Swift helper (`t3nokvm-macos inspect-prompts`) if installed (includes AXUIElement buttons)
   const helperRes = await exec.execShell(
     `if [ -x ${shellQuote(helperPath)} ]; then ${shellQuote(helperPath)} inspect-prompts; fi`,
     { timeoutMs: 8000 },

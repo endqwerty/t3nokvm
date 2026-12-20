@@ -2,9 +2,9 @@
 set -euo pipefail
 
 # One-time owner bootstrap script for a target macOS machine.
-# Run physically (or in an authorized local terminal) on the Mac you want to manage with nokvm.
+# Run physically (or in an authorized local terminal) on the Mac you want to manage with t3nokvm.
 
-echo "==> nokvm macOS Host Setup"
+echo "==> t3nokvm macOS Host Setup"
 echo "    macOS $(sw_vers -productVersion) ($(uname -m))"
 
 # 1. Prevent Screen Sharing disconnect from re-locking the screen / detaching Keychain
@@ -35,12 +35,12 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 HELPER_DIR="$REPO_ROOT/native/macos-helper"
 
 if command -v swift >/dev/null 2>&1 && [ -d "$HELPER_DIR" ]; then
-  echo "==> Building nokvm-macos Swift helper..."
+  echo "==> Building t3nokvm-macos Swift helper..."
   (cd "$HELPER_DIR" && swift build -c release)
-  sudo install -m 0755 "$HELPER_DIR/.build/release/nokvm-macos" /usr/local/bin/nokvm-macos
-  echo "    [OK] Installed /usr/local/bin/nokvm-macos"
+  sudo install -m 0755 "$HELPER_DIR/.build/release/t3nokvm-macos" /usr/local/bin/t3nokvm-macos
+  echo "    [OK] Installed /usr/local/bin/t3nokvm-macos"
 else
-  echo "    [SKIP] Xcode Command Line Tools (swift) not installed; RFB & SSH features still work without nokvm-macos."
+  echo "    [SKIP] Xcode Command Line Tools (swift) not installed; RFB & SSH features still work without t3nokvm-macos."
 fi
 
 # 5. Check Apple Silicon macOS 26+ pre-boot FileVault SSH unlock capability
@@ -52,6 +52,6 @@ fi
 
 echo ""
 echo "==> Done! Next steps:"
-echo "    1. Run: nokvm init --target mac --host <this-mac-ip-or-127.0.0.1> --user $(whoami)"
-echo "    2. Run: nokvm doctor --target mac"
-echo "    3. Run: nokvm verify --target mac --out ./verify-reports/macbook"
+echo "    1. Run: t3nokvm init --target mac --host <this-mac-ip-or-127.0.0.1> --user $(whoami)"
+echo "    2. Run: t3nokvm doctor --target mac"
+echo "    3. Run: t3nokvm verify --target mac --out ./verify-reports/macbook"

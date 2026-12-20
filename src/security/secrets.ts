@@ -10,7 +10,7 @@ import type { SecretRef } from "../config/schema.js";
 export function resolveSecret(ref: SecretRef | undefined, label: string): string {
   if (!ref) {
     throw new Error(
-      `Missing secret reference for ${label}. Configure it in ~/.config/nokvm/config.json (env, file, keychain, or op).`,
+      `Missing secret reference for ${label}. Configure it in ~/.config/t3nokvm/config.json (env, file, keychain, or op).`,
     );
   }
 

@@ -124,7 +124,7 @@ static void send_key_usage(vhid_service::client& client, uint16_t usage, bool sh
 
 int main(int argc, char** argv) {
   if (argc < 2) {
-    std::cerr << "Usage: sudo nokvm-vhid <move|click|type|key> [options]\n";
+    std::cerr << "Usage: sudo t3nokvm-vhid <move|click|type|key> [options]\n";
     return 1;
   }
 

@@ -1,15 +1,15 @@
 ---
-name: nokvm
+name: t3nokvm
 description: Unblock macOS permission prompts, unlock Lock Screen/Keychain/FileVault, heal hung pboard/Screen Sharing, and control remote Macs through T3 Code MCP without a hardware KVM.
 ---
 
-# `nokvm` Agent Operating Guide (T3 Code)
+# `t3nokvm` Agent Operating Guide (T3 Code)
 
-Use the `nokvm` MCP server whenever a task on a macOS machine stalls on a system prompt, locked screen, locked Keychain, hung clipboard daemon (`pboard`), headless display issue, or post-reboot FileVault prompt.
+Use the `t3nokvm` MCP server whenever a task on a macOS machine stalls on a system prompt, locked screen, locked Keychain, hung clipboard daemon (`pboard`), headless display issue, or post-reboot FileVault prompt.
 
 ## Core Rules
 1. **Never ask the user to paste their macOS password into chat.** Use `mac_unlock_session`, `mac_keychain_unlock`, or `mac_filevault_unlock` so credentials stay inside the owner's local secret broker.
-2. **Respect owner authorization.** If a tool returns `Policy denied`, tell the user the exact `nokvm grant` command (or tell them to click **Grant 15m Agent Lease** in `nokvm ui`) instead of retrying in a loop.
+2. **Respect owner authorization.** If a tool returns `Policy denied`, tell the user the exact `t3nokvm grant` command (or tell them to click **Grant 15m Agent Lease** in `t3nokvm ui`) instead of retrying in a loop.
 3. **Always verify dismissal.** After clicking or unlocking a protected prompt, call `mac_inspect_prompts` or `mac_screenshot` to confirm the prompt actually cleared.
 
 ## Standard Unblock Loop

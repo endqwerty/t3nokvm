@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, describe, expect, it } from "vitest";
-import { NoKVMConfigSchema } from "../src/config/schema.js";
+import { T3NoKVMConfigSchema } from "../src/config/schema.js";
 import { createNoKvmMcpServer } from "../src/mcp/server.js";
 
 const dirs: string[] = [];
@@ -12,12 +12,12 @@ afterEach(() => {
   while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
 });
 
-describe("NoKVM T3 Code MCP Server", () => {
+describe("T3NoKVM T3 Code MCP Server", () => {
   it("registers all 14 tools and enforces owner-approved policy on elevated actions", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "nokvm-mcp-"));
+    const dir = mkdtempSync(join(tmpdir(), "t3nokvm-mcp-"));
     dirs.push(dir);
 
-    const config = NoKVMConfigSchema.parse({
+    const config = T3NoKVMConfigSchema.parse({
       defaultTarget: "mac",
       policyMode: "owner-approved",
       killSwitchFile: join(dir, "KILL"),
