@@ -79,7 +79,7 @@ enum AccessibilityInspector {
     private static func verifyAppleSignedProcess(pid: pid_t) -> (verified: Bool, identifier: String?) {
         guard pid > 0 else { return (false, nil) }
 
-        var pathBuffer = [CChar](repeating: 0, count: Int(PROC_PIDPATHINFO_MAXSIZE))
+        var pathBuffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
         let pathLen = proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count))
         guard pathLen > 0 else { return (false, nil) }
         let executablePath = String(cString: pathBuffer)
