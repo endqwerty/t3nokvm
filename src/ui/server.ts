@@ -8,17 +8,18 @@ import {
   resolveTarget,
 } from "../config/store.js";
 import {
-  captureScreenshot,
   manageVirtualDisplay,
   performBrokeredUnlock,
-  performClick,
-  performKeyShortcut,
-  performTypeText,
 } from "../macos/backends.js";
+import { pullMacClipboard, pushMacClipboard } from "../macos/clipboard.js";
 import { inspectMacHealth, recoverMacServices } from "../macos/health.js";
 import { unlockKeychain } from "../macos/keychain.js";
 import { inspectActivePrompts } from "../macos/prompts.js";
+import { sendWakeOnLan } from "../power/wol.js";
+import { keyNameToKeysym } from "../rfb/keysyms.js";
+import { TargetSessionManager, type StreamFramePayload } from "../runtime/target-session.js";
 import { AuditLogger } from "../security/audit.js";
+import { OwnerSessionAuth } from "../security/owner-session.js";
 import { PolicyEngine, type Capability } from "../security/policy.js";
 import { TargetExecutor } from "../transport/target.js";
 
@@ -31,6 +32,8 @@ const ALL_CAPS: Capability[] = [
   "filevault",
   "service-recovery",
   "virtual-display",
+  "clipboard",
+  "power-cycle",
 ];
 
 async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
@@ -68,6 +71,37 @@ function readRecentAudit(filePath: string, limit = 30): unknown[] {
     })
     .filter(Boolean)
     .reverse();
+}
+
+function browserKeyToKeysym(key: string): number | null {
+  const map: Record<string, string> = {
+    Enter: "return",
+    Escape: "escape",
+    Tab: "tab",
+    Backspace: "backspace",
+    Delete: "delete",
+    ArrowLeft: "left",
+    ArrowRight: "right",
+    ArrowUp: "up",
+    ArrowDown: "down",
+    Home: "home",
+    End: "end",
+    PageUp: "pageup",
+    PageDown: "pagedown",
+    Meta: "cmd",
+    Control: "ctrl",
+    Alt: "alt",
+    Shift: "shift",
+    " ": "space",
+  };
+  try {
+    if (key in map) return keyNameToKeysym(map[key]!);
+    if (key.length === 1) return keyNameToKeysym(key);
+    if (/^F([1-9]|1[0-2])$/.test(key)) return keyNameToKeysym(key.toLowerCase());
+  } catch {
+    return null;
+  }
+  return null;
 }
 
 function renderHtml(targetId: string): string {
@@ -125,11 +159,12 @@ function renderHtml(targetId: string): string {
     }
     button:hover { border-color: var(--accent); }
     button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    button.active { background: #1e3a5f; border-color: var(--accent); color: #dbeafe; }
     button.danger { background: #3b1318; border-color: var(--danger); color: #fecaca; font-weight: 700; }
     button.danger.active { background: var(--danger); color: #fff; }
     main {
       display: grid;
-      grid-template-columns: 1fr 340px;
+      grid-template-columns: 1fr 350px;
       min-height: 0;
     }
     @media (max-width: 960px) {
@@ -149,7 +184,9 @@ function renderHtml(targetId: string): string {
       justify-content: center;
       overflow: auto;
       padding: 8px;
+      outline: none;
     }
+    .canvas-wrap:focus { box-shadow: inset 0 0 0 2px var(--accent); }
     #screen {
       max-width: 100%;
       max-height: 100%;
@@ -157,16 +194,21 @@ function renderHtml(targetId: string): string {
       cursor: crosshair;
       border: 1px solid var(--border);
       background: #000;
+      user-select: none;
+      -webkit-user-drag: none;
     }
     .input-bar {
       display: flex;
+      flex-wrap: wrap;
       gap: 6px;
       padding: 8px 10px;
       border-top: 1px solid var(--border);
       background: var(--surface);
+      align-items: center;
     }
     .input-bar input {
       flex: 1;
+      min-width: 180px;
       background: var(--bg);
       color: var(--text);
       border: 1px solid var(--border);
@@ -184,7 +226,7 @@ function renderHtml(targetId: string): string {
     }
     section { border-bottom: 1px solid var(--border); padding-bottom: 10px; }
     h3 { margin: 0 0 8px; font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
-    .kv { display: grid; grid-template-columns: 120px 1fr; gap: 4px 8px; font-size: 12px; }
+    .kv { display: grid; grid-template-columns: 118px 1fr; gap: 4px 8px; font-size: 12px; }
     .kv .k { color: var(--muted); }
     .prompt-banner {
       background: #2b1f09;
@@ -203,6 +245,17 @@ function renderHtml(targetId: string): string {
     }
     .audit-row strong { color: var(--text); }
     .audit-row.deny strong { color: var(--danger); }
+    textarea {
+      width: 100%;
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 6px;
+      font: 12px/1.35 inherit;
+      resize: vertical;
+      min-height: 48px;
+    }
     #toast { font-size: 12px; color: var(--muted); }
   </style>
 </head>
@@ -211,15 +264,14 @@ function renderHtml(targetId: string): string {
     <div class="brand">
       <span id="statusDot" class="dot"></span>
       <span>t3nokvm · ${targetId}</span>
-      <span id="toast">Connecting...</span>
+      <span id="streamState" style="font-size:11px;color:var(--muted)">stream: connecting</span>
+      <span id="toast"></span>
     </div>
     <div class="controls">
-      <button onclick="refreshFrame()">Refresh</button>
-      <button id="autoBtn" onclick="toggleAuto()">Live: ON</button>
       <button onclick="api('/api/unlock-session')">Brokered Unlock</button>
       <button onclick="api('/api/recover-pboard')">Heal pboard</button>
       <button onclick="api('/api/unlock-keychain')">Unlock Keychain</button>
-      <button class="primary" onclick="api('/api/grant', { minutes: 15 })">Grant 15m Agent Lease</button>
+      <button class="primary" onclick="api('/api/grant', { minutes: 15 })">Grant 15m Lease</button>
       <button onclick="api('/api/revoke')">Revoke</button>
       <button id="killBtn" class="danger" onclick="toggleKill()">KILL SWITCH</button>
     </div>
@@ -227,8 +279,8 @@ function renderHtml(targetId: string): string {
 
   <main>
     <div class="stage">
-      <div class="canvas-wrap">
-        <img id="screen" alt="macOS RFB display" />
+      <div id="canvasWrap" class="canvas-wrap" tabindex="0" title="Click screen to focus direct keyboard input; right-click and drag supported">
+        <img id="screen" alt="macOS live RFB stream" draggable="false" />
       </div>
       <div class="input-bar">
         <input id="textInput" placeholder="Type text to Mac (Enter submits)..." onkeydown="if(event.key==='Enter') sendTypedText()" />
@@ -237,6 +289,7 @@ function renderHtml(targetId: string): string {
         <button onclick="sendKey('escape')">Esc</button>
         <button onclick="sendKey('tab')">Tab</button>
         <button onclick="sendKey('cmd+space')">Cmd+Space</button>
+        <button onclick="api('/api/release-inputs')">Release Keys</button>
       </div>
     </div>
 
@@ -254,10 +307,19 @@ function renderHtml(targetId: string): string {
         <div id="authBox" class="kv"></div>
       </section>
       <section>
-        <h3>Headless Virtual Display</h3>
+        <h3>Isolated Clipboard (Never Auto-Synced)</h3>
+        <textarea id="clipBox" placeholder="Explicit clipboard text..."></textarea>
+        <div class="controls" style="margin-top:6px">
+          <button onclick="pullClip()">Pull from Mac</button>
+          <button onclick="pushClip()">Push to Mac</button>
+        </div>
+      </section>
+      <section>
+        <h3>Display & Power</h3>
         <div class="controls">
-          <button onclick="api('/api/virtual-display', { action: 'start', width: 1920, height: 1080, hiDpi: true })">Start 4K HiDPI</button>
-          <button onclick="api('/api/virtual-display', { action: 'stop' })">Stop</button>
+          <button onclick="api('/api/virtual-display', { action: 'start', width: 1920, height: 1080, hiDpi: true })">Start 4K Display</button>
+          <button onclick="api('/api/virtual-display', { action: 'stop' })">Stop Display</button>
+          <button onclick="api('/api/wol')">Wake-on-LAN</button>
         </div>
       </section>
       <section style="border-bottom:none">
@@ -268,18 +330,19 @@ function renderHtml(targetId: string): string {
   </main>
 
   <script>
-    let autoRefresh = true;
     let frameWidth = 0;
     let frameHeight = 0;
     let killed = false;
-    let busy = false;
+    let pointerMask = 0;
+    let lastMoveSent = 0;
     const img = document.getElementById('screen');
+    const wrap = document.getElementById('canvasWrap');
     const toast = document.getElementById('toast');
+    const streamState = document.getElementById('streamState');
 
     function setToast(msg) { toast.textContent = msg; }
 
     async function api(url, body = {}) {
-      setToast('Running ' + url + '...');
       const res = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -288,27 +351,95 @@ function renderHtml(targetId: string): string {
       const data = await res.json();
       if (!res.ok) {
         setToast('Error: ' + (data.error || res.status));
-      } else {
-        setToast(data.message || 'OK');
+      } else if (data.message) {
+        setToast(data.message);
       }
-      await refreshStatus();
-      setTimeout(refreshFrame, 350);
+      refreshStatus();
       return data;
     }
 
-    async function refreshFrame() {
-      if (busy) return;
-      busy = true;
-      try {
-        const res = await fetch('/api/frame?t=' + Date.now());
-        if (!res.ok) return;
-        const data = await res.json();
-        frameWidth = data.width;
-        frameHeight = data.height;
-        img.src = 'data:image/png;base64,' + data.pngBase64;
-      } finally {
-        busy = false;
-      }
+    function connectStream() {
+      const es = new EventSource('/api/stream');
+      es.addEventListener('frame', (ev) => {
+        const f = JSON.parse(ev.data);
+        frameWidth = f.width;
+        frameHeight = f.height;
+        img.src = 'data:image/png;base64,' + f.pngBase64;
+        streamState.textContent = 'stream: live (' + f.width + 'x' + f.height + ' #' + f.seq + ')';
+      });
+      es.addEventListener('status', (ev) => {
+        streamState.textContent = 'stream: ' + ev.data;
+      });
+      es.onerror = () => {
+        streamState.textContent = 'stream: reconnecting...';
+      };
+    }
+
+    function toCoords(ev) {
+      const rect = img.getBoundingClientRect();
+      return {
+        x: Math.max(0, Math.round(((ev.clientX - rect.left) / rect.width) * frameWidth)),
+        y: Math.max(0, Math.round(((ev.clientY - rect.top) / rect.height) * frameHeight)),
+      };
+    }
+
+    function buttonBit(btn) {
+      if (btn === 0) return 1;
+      if (btn === 1) return 2;
+      if (btn === 2) return 4;
+      return 0;
+    }
+
+    img.addEventListener('contextmenu', (e) => e.preventDefault());
+    img.addEventListener('mousedown', (ev) => {
+      if (!frameWidth || !frameHeight) return;
+      ev.preventDefault();
+      wrap.focus();
+      pointerMask |= buttonBit(ev.button);
+      const { x, y } = toCoords(ev);
+      fetch('/api/pointer', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ x, y, mask: pointerMask }) });
+    });
+    window.addEventListener('mouseup', (ev) => {
+      if (pointerMask === 0 || !frameWidth) return;
+      pointerMask &= ~buttonBit(ev.button);
+      const { x, y } = toCoords(ev);
+      fetch('/api/pointer', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ x, y, mask: pointerMask }) });
+    });
+    img.addEventListener('mousemove', (ev) => {
+      if (!frameWidth || (pointerMask === 0 && Date.now() - lastMoveSent < 120)) return;
+      if (Date.now() - lastMoveSent < 40) return;
+      lastMoveSent = Date.now();
+      const { x, y } = toCoords(ev);
+      fetch('/api/pointer', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ x, y, mask: pointerMask }) });
+    });
+    img.addEventListener('wheel', (ev) => {
+      if (!frameWidth) return;
+      ev.preventDefault();
+      const { x, y } = toCoords(ev);
+      const deltaY = ev.deltaY > 0 ? 3 : -3;
+      fetch('/api/scroll', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ x, y, deltaY }) });
+    }, { passive: false });
+
+    wrap.addEventListener('keydown', (ev) => {
+      ev.preventDefault();
+      fetch('/api/key-raw', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key: ev.key, down: true }) });
+    });
+    wrap.addEventListener('keyup', (ev) => {
+      ev.preventDefault();
+      fetch('/api/key-raw', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key: ev.key, down: false }) });
+    });
+    window.addEventListener('blur', () => {
+      pointerMask = 0;
+      fetch('/api/release-inputs', { method: 'POST' });
+    });
+
+    async function pullClip() {
+      const data = await api('/api/clipboard/pull');
+      if (data.text !== undefined) document.getElementById('clipBox').value = data.text;
+    }
+    async function pushClip() {
+      const text = document.getElementById('clipBox').value;
+      await api('/api/clipboard/push', { text });
     }
 
     async function refreshStatus() {
@@ -319,7 +450,7 @@ function renderHtml(targetId: string): string {
       const killBtn = document.getElementById('killBtn');
       const dot = document.getElementById('statusDot');
       killBtn.classList.toggle('active', killed);
-      killBtn.textContent = killed ? 'KILL ACTIVE (CLICK TO RESUME)' : 'KILL SWITCH';
+      killBtn.textContent = killed ? 'KILL ACTIVE (RESUME)' : 'KILL SWITCH';
       dot.className = 'dot' + (killed ? ' danger' : (s.prompts?.hasProtectedPrompt ? ' warn' : ''));
 
       const h = s.health || {};
@@ -329,7 +460,7 @@ function renderHtml(targetId: string): string {
         ['RFB 5900', h.rfbListening ? 'listening' : 'DOWN'],
         ['pboard', h.pboardHealthy ? 'healthy' : 'HUNG'],
         ['Screen Lock', String(h.screenLocked)],
-        ['RestoreState', String(h.restoreMachineState)],
+        ['Session', s.streamConnected ? 'persistent' : 'standby'],
       ].map(([k,v]) => '<div class="k">' + k + '</div><div>' + v + '</div>').join('');
 
       document.getElementById('authBox').innerHTML = [
@@ -348,14 +479,6 @@ function renderHtml(targetId: string): string {
       ).join('');
     }
 
-    img.addEventListener('click', async (ev) => {
-      if (!frameWidth || !frameHeight) return;
-      const rect = img.getBoundingClientRect();
-      const x = Math.round(((ev.clientX - rect.left) / rect.width) * frameWidth);
-      const y = Math.round(((ev.clientY - rect.top) / rect.height) * frameHeight);
-      await api('/api/click', { x, y, coordinateSpace: 'framebuffer' });
-    });
-
     async function sendTypedText() {
       const el = document.getElementById('textInput');
       const text = el.value;
@@ -363,24 +486,12 @@ function renderHtml(targetId: string): string {
       el.value = '';
       await api('/api/type', { text, pressEnter: false });
     }
-
-    async function sendKey(shortcut) {
-      await api('/api/key', { shortcut });
-    }
-
-    async function toggleKill() {
-      await api(killed ? '/api/unkill' : '/api/kill');
-    }
-
-    function toggleAuto() {
-      autoRefresh = !autoRefresh;
-      document.getElementById('autoBtn').textContent = 'Live: ' + (autoRefresh ? 'ON' : 'OFF');
-    }
+    async function sendKey(shortcut) { await api('/api/key', { shortcut }); }
+    async function toggleKill() { await api(killed ? '/api/unkill' : '/api/kill'); }
 
     refreshStatus();
-    refreshFrame();
-    setInterval(() => { if (autoRefresh) refreshFrame(); }, 1800);
-    setInterval(refreshStatus, 4000);
+    connectStream();
+    setInterval(refreshStatus, 5000);
   </script>
 </body>
 </html>`;
@@ -390,14 +501,20 @@ export interface StartUiOptions {
   targetId?: string;
   host?: string;
   port?: number;
+  ownerToken?: string;
 }
 
 export async function startWebUiServer(options: StartUiOptions = {}): Promise<{
   url: string;
+  authUrl: string;
+  ownerToken: string;
   close: () => Promise<void>;
 }> {
   const host = options.host ?? "127.0.0.1";
   const port = options.port ?? 4777;
+  const auth = new OwnerSessionAuth(options.ownerToken);
+  const sessionManager = new TargetSessionManager();
+  const sseClients = new Set<ServerResponse>();
 
   const getContext = () => {
     const config = loadConfig();
@@ -415,15 +532,82 @@ export async function startWebUiServer(options: StartUiOptions = {}): Promise<{
   const server = createServer(async (req, res) => {
     try {
       const url = new URL(req.url ?? "/", `http://${host}:${port}`);
-      const { config, target, exec, policy, audit } = getContext();
 
+      // Owner token bootstrap: GET /?token=<ownerToken> sets HttpOnly cookie and strips token from URL
       if (req.method === "GET" && url.pathname === "/") {
+        const qToken = url.searchParams.get("token");
+        if (qToken && auth.verifyToken(qToken)) {
+          res.writeHead(302, {
+            Location: "/",
+            "Set-Cookie": auth.makeCookieHeader(),
+            "Cache-Control": "no-store",
+          });
+          res.end();
+          return;
+        }
+        if (!auth.isAuthorized(req, url)) {
+          res.writeHead(401, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end("Unauthorized: open the authenticated URL printed by `t3nokvm ui` (/?token=...).");
+          return;
+        }
+        const { target } = getContext();
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
         res.end(renderHtml(target.id));
         return;
       }
 
+      // Every /api/* route strictly requires independent owner authentication
+      if (!auth.isAuthorized(req, url)) {
+        sendJson(res, 401, {
+          error: "Unauthorized: valid owner Bearer token or session cookie required.",
+        });
+        return;
+      }
+
+      const { config, target, exec, policy, audit } = getContext();
+
+      if (req.method === "GET" && url.pathname === "/api/stream") {
+        if (policy.isKilled()) {
+          sendJson(res, 423, { error: "Kill switch active. Disengage kill switch to resume stream." });
+          return;
+        }
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream",
+          "Cache-Control": "no-cache",
+          Connection: "keep-alive",
+        });
+        sseClients.add(res);
+        const session = sessionManager.getOrCreate(target);
+
+        const onFrame = (frame: StreamFramePayload) => {
+          if (!res.writableEnded) {
+            res.write(`event: frame\ndata: ${JSON.stringify(frame)}\n\n`);
+          }
+        };
+        const onDisconnected = (msg: string) => {
+          if (!res.writableEnded) {
+            res.write(`event: status\ndata: disconnected (${msg})\n\n`);
+          }
+        };
+        session.on("frame", onFrame);
+        session.on("disconnected", onDisconnected);
+
+        const cached = session.getLastFrame();
+        if (cached) onFrame(cached);
+        void session.ensureConnected().catch((err) => {
+          onDisconnected(err instanceof Error ? err.message : String(err));
+        });
+
+        req.on("close", () => {
+          session.off("frame", onFrame);
+          session.off("disconnected", onDisconnected);
+          sseClients.delete(res);
+        });
+        return;
+      }
+
       if (req.method === "GET" && url.pathname === "/api/status") {
+        const session = sessionManager.getOrCreate(target);
         const [health, prompts] = await Promise.all([
           inspectMacHealth(exec).catch((e) => ({ error: String(e) })),
           inspectActivePrompts(exec).catch(() => ({ hasProtectedPrompt: false, prompts: [] })),
@@ -432,6 +616,7 @@ export async function startWebUiServer(options: StartUiOptions = {}): Promise<{
           target: target.id,
           policyMode: config.policyMode,
           killSwitchActive: policy.isKilled(),
+          streamConnected: session.isActive(),
           activeLeases: policy.listActiveLeases(),
           health,
           prompts,
@@ -441,89 +626,148 @@ export async function startWebUiServer(options: StartUiOptions = {}): Promise<{
       }
 
       if (req.method === "GET" && url.pathname === "/api/frame") {
-        const cap = await captureScreenshot(exec, false);
-        sendJson(res, 200, cap);
+        if (policy.isKilled()) {
+          sendJson(res, 423, { error: "Kill switch active." });
+          return;
+        }
+        const session = sessionManager.getOrCreate(target);
+        const frame = await session.snapshotNow();
+        sendJson(res, 200, frame);
         return;
       }
 
-      if (req.method === "POST" && url.pathname === "/api/click") {
+      // Owner-authenticated kill/unkill/grant/revoke routes
+      if (req.method === "POST" && url.pathname === "/api/grant") {
         const body = await readJsonBody(req);
-        const x = Number(body["x"] ?? 0);
-        const y = Number(body["y"] ?? 0);
-        const coordinateSpace =
-          body["coordinateSpace"] === "logical" ? "logical" : "framebuffer";
-        audit.record({
-          actor: "owner-ui",
+        const minutes = Math.max(1, Math.min(240, Number(body["minutes"] ?? 15)));
+        const lease = policy.grantLease({
+          capabilities: ALL_CAPS,
           target: target.id,
-          action: "ui_click",
-          capability: "input",
-          decision: "allow",
-          metadata: { x, y, coordinateSpace },
+          durationSeconds: Math.round(minutes * 60),
+          grantedBy: "owner-ui",
+          reason: "Granted from authenticated t3nokvm web console",
         });
-        const out = await performClick(exec, { x, y, backend: "rfb", coordinateSpace });
-        sendJson(res, 200, { ok: true, message: out.details });
+        sendJson(res, 200, { ok: true, message: `Granted ${minutes}m lease (${lease.id})`, lease });
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/revoke") {
+        policy.revokeAllLeases();
+        sendJson(res, 200, { ok: true, message: "All agent leases revoked." });
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/kill") {
+        policy.engageKillSwitch("Owner engaged kill switch in t3nokvm web console");
+        policy.revokeAllLeases();
+        await sessionManager.killAll();
+        for (const client of sseClients) {
+          client.write("event: status\ndata: killed\n\n");
+          client.end();
+        }
+        sseClients.clear();
+        sendJson(res, 200, { ok: true, message: "Kill switch ENGAGED. All active streams and leases terminated." });
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/unkill") {
+        policy.disengageKillSwitch();
+        sendJson(res, 200, { ok: true, message: "Kill switch disengaged." });
+        return;
+      }
+
+      // Block all mutating/control actions immediately if kill switch is active
+      if (policy.isKilled()) {
+        sendJson(res, 423, { error: "Kill switch is active. Disengage kill switch first." });
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/pointer") {
+        const body = await readJsonBody(req);
+        const session = sessionManager.getOrCreate(target);
+        await session.pointer(Number(body["x"] ?? 0), Number(body["y"] ?? 0), Number(body["mask"] ?? 0));
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/scroll") {
+        const body = await readJsonBody(req);
+        const session = sessionManager.getOrCreate(target);
+        await session.scroll(Number(body["x"] ?? 0), Number(body["y"] ?? 0), Number(body["deltaY"] ?? 0));
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/key-raw") {
+        const body = await readJsonBody(req);
+        const ks = browserKeyToKeysym(String(body["key"] ?? ""));
+        if (ks !== null) {
+          const session = sessionManager.getOrCreate(target);
+          await session.keyEvent(ks, Boolean(body["down"]));
+        }
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/release-inputs") {
+        const session = sessionManager.getOrCreate(target);
+        await session.releaseAllInputs();
+        sendJson(res, 200, { ok: true, message: "Released held keys and mouse buttons." });
         return;
       }
 
       if (req.method === "POST" && url.pathname === "/api/type") {
         const body = await readJsonBody(req);
         const text = String(body["text"] ?? "");
-        const pressEnter = Boolean(body["pressEnter"]);
-        audit.record({
-          actor: "owner-ui",
-          target: target.id,
-          action: "ui_type",
-          capability: "input",
-          decision: "allow",
-          metadata: { length: text.length, pressEnter },
-        });
-        const out = await performTypeText(exec, { text, pressEnter, backend: "rfb" });
-        sendJson(res, 200, { ok: true, message: out.details });
+        const session = sessionManager.getOrCreate(target);
+        audit.record({ actor: "owner-ui", target: target.id, action: "ui_type", capability: "input", decision: "allow", metadata: { length: text.length } });
+        await session.typeText(text);
+        if (body["pressEnter"]) await session.pressShortcut("return");
+        sendJson(res, 200, { ok: true, message: `Typed ${text.length} chars` });
         return;
       }
 
       if (req.method === "POST" && url.pathname === "/api/key") {
         const body = await readJsonBody(req);
         const shortcut = String(body["shortcut"] ?? "return");
-        audit.record({
-          actor: "owner-ui",
-          target: target.id,
-          action: "ui_key",
-          capability: "input",
-          decision: "allow",
-          metadata: { shortcut },
-        });
-        const out = await performKeyShortcut(exec, { shortcut, backend: "rfb" });
-        sendJson(res, 200, { ok: true, message: out.details });
+        const session = sessionManager.getOrCreate(target);
+        await session.pressShortcut(shortcut);
+        sendJson(res, 200, { ok: true, message: `Sent ${shortcut}` });
         return;
       }
 
       if (req.method === "POST" && url.pathname === "/api/unlock-session") {
-        audit.record({
-          actor: "owner-ui",
-          target: target.id,
-          action: "ui_unlock_session",
-          capability: "unlock-session",
-          decision: "allow",
-        });
-        const out = await performBrokeredUnlock(exec, {
-          wakeDisplay: false,
-          backend: "rfb",
-          requireProtectedTarget: true,
-        });
+        audit.record({ actor: "owner-ui", target: target.id, action: "ui_unlock_session", capability: "unlock-session", decision: "allow" });
+        const out = await performBrokeredUnlock(exec, { wakeDisplay: false, backend: "rfb", requireProtectedTarget: true });
         sendJson(res, 200, { ok: true, message: out.details });
         return;
       }
 
       if (req.method === "POST" && url.pathname === "/api/recover-pboard") {
         const out = await recoverMacServices(exec, { restartPboard: true });
-        sendJson(res, 200, { ok: true, message: out.recovered.join("; ") });
+        sendJson(res, 200, { ok: out.warnings.length === 0, message: [...out.recovered, ...out.warnings].join("; ") });
         return;
       }
 
       if (req.method === "POST" && url.pathname === "/api/unlock-keychain") {
         const out = await unlockKeychain(exec);
         sendJson(res, 200, { ok: out.unlocked, message: out.message });
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/clipboard/pull") {
+        const out = await pullMacClipboard(exec);
+        audit.record({ actor: "owner-ui", target: target.id, action: "ui_clipboard_pull", capability: "clipboard", decision: "allow", metadata: { length: out.text.length } });
+        sendJson(res, 200, { ok: true, text: out.text, message: `Pulled ${out.text.length} chars from Mac clipboard` });
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/api/clipboard/push") {
+        const body = await readJsonBody(req);
+        const text = String(body["text"] ?? "");
+        const out = await pushMacClipboard(exec, text);
+        audit.record({ actor: "owner-ui", target: target.id, action: "ui_clipboard_push", capability: "clipboard", decision: "allow", metadata: { bytes: out.byteLength } });
+        sendJson(res, 200, { ok: true, message: `Pushed ${out.byteLength} bytes to Mac clipboard` });
         return;
       }
 
@@ -539,36 +783,16 @@ export async function startWebUiServer(options: StartUiOptions = {}): Promise<{
         return;
       }
 
-      if (req.method === "POST" && url.pathname === "/api/grant") {
-        const body = await readJsonBody(req);
-        const minutes = Math.max(1, Math.min(240, Number(body["minutes"] ?? 15)));
-        const lease = policy.grantLease({
-          capabilities: ALL_CAPS,
-          target: target.id,
-          durationSeconds: Math.round(minutes * 60),
-          grantedBy: "owner-ui",
-          reason: "Granted from t3nokvm web console",
+      if (req.method === "POST" && url.pathname === "/api/wol") {
+        if (!target.macAddress) {
+          sendJson(res, 400, { error: `No macAddress configured for target "${target.id}".` });
+          return;
+        }
+        const out = await sendWakeOnLan({
+          macAddress: target.macAddress,
+          broadcastAddress: target.wolBroadcastAddress,
         });
-        sendJson(res, 200, { ok: true, message: `Granted ${minutes}m lease (${lease.id})`, lease });
-        return;
-      }
-
-      if (req.method === "POST" && url.pathname === "/api/revoke") {
-        policy.revokeAllLeases();
-        sendJson(res, 200, { ok: true, message: "All agent leases revoked." });
-        return;
-      }
-
-      if (req.method === "POST" && url.pathname === "/api/kill") {
-        policy.engageKillSwitch("Owner engaged kill switch in t3nokvm web console");
-        policy.revokeAllLeases();
-        sendJson(res, 200, { ok: true, message: "Kill switch ENGAGED. All agent control blocked." });
-        return;
-      }
-
-      if (req.method === "POST" && url.pathname === "/api/unkill") {
-        policy.disengageKillSwitch();
-        sendJson(res, 200, { ok: true, message: "Kill switch disengaged." });
+        sendJson(res, 200, { ok: true, message: `Sent ${out.packetsSent} Wake-on-LAN magic packets to ${out.macAddress}` });
         return;
       }
 
@@ -581,10 +805,20 @@ export async function startWebUiServer(options: StartUiOptions = {}): Promise<{
   await new Promise<void>((resolve) => server.listen(port, host, resolve));
   const addr = server.address();
   const actualPort = typeof addr === "object" && addr ? addr.port : port;
-  const actualUrl = `http://${host}:${actualPort}`;
+  const baseUrl = `http://${host}:${actualPort}`;
+  const authUrl = `${baseUrl}/?token=${encodeURIComponent(auth.token)}`;
 
   return {
-    url: actualUrl,
-    close: () => new Promise<void>((resolve, reject) => server.close((e) => (e ? reject(e) : resolve()))),
+    url: baseUrl,
+    authUrl,
+    ownerToken: auth.token,
+    close: async () => {
+      for (const c of sseClients) c.end();
+      sseClients.clear();
+      await sessionManager.killAll();
+      await new Promise<void>((resolve, reject) =>
+        server.close((e) => (e ? reject(e) : resolve())),
+      );
+    },
   };
 }
