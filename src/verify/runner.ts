@@ -12,6 +12,7 @@ import {
   performKeyShortcut,
 } from "../macos/backends.js";
 import type { TargetExecutor } from "../transport/target.js";
+import { shellQuote } from "../transport/target.js";
 import type { VerificationStatus } from "./scenarios.js";
 
 export interface BackendTrialResult {
@@ -148,7 +149,7 @@ export async function runMacVerificationSuite(
       let evidence = `Initial keychain unlocked=${before.unlocked}, settings="${before.rawSettings}". `;
       if (options.includeDestructive && exec.target.loginPasswordRef) {
         await exec.execShell(
-          `KC=${exec.target.keychainPath.startsWith("~/") ? `"$HOME/${exec.target.keychainPath.slice(2)}"` : exec.target.keychainPath}; security lock-keychain "$KC"`,
+          `KC=${exec.target.keychainPath.startsWith("~/") ? `"$HOME/"${shellQuote(exec.target.keychainPath.slice(2))}` : shellQuote(exec.target.keychainPath)}; security lock-keychain "$KC"`,
           { timeoutMs: 6000 },
         );
         const locked = await getKeychainStatus(exec);
@@ -168,7 +169,7 @@ export async function runMacVerificationSuite(
           title: "Keychain zero-exposure unlock & auto-lock hardening",
           status: "skipped",
           durationMs: Date.now() - t0,
-          evidence: `${evidence}Skipped active lock/unlock test because target.loginPasswordRef is not configured.`,
+          evidence: `${evidence}Skipped active lock/unlock test because ${!options.includeDestructive ? "--include-destructive was not passed" : "target.loginPasswordRef is not configured"}.`,
         });
       }
     } catch (err) {
@@ -250,15 +251,15 @@ export async function runMacVerificationSuite(
         const diff = pngDiffRatio(beforePng, Buffer.from(afterCap.pngBase64, "base64"));
 
         // Clean up any leftover probe process
-        await exec.execShell("pkill -f 't3nokvm-probe' 2>/dev/null || true", { timeoutMs: 4000 });
+        await exec.execShell("pkill -f '[t]3nokvm-probe' 2>/dev/null || true", { timeoutMs: 4000 });
 
         trials.push({
           backend,
           status: !stillOpen ? "pass" : "fail",
-          evidence: `SecurityAgent visible in RFB (${beforeCap.width}x${beforeCap.height}); method=${cancelBtn ? "click-cancel" : "escape"}; dismissed=${!stillOpen}; pixelDiff=${diff.toFixed(4)}`,
+          evidence: `SecurityAgent visible in RFB (${beforeCap.width}x${beforeCap.height}); method=${cancelBtn ? "click-cancel" : "escape"}; dismissed=${!stillOpen}; byteDiff=${diff.toFixed(4)}`,
         });
       } catch (err) {
-        await exec.execShell("pkill -f 't3nokvm-probe' 2>/dev/null || true", { timeoutMs: 4000 });
+        await exec.execShell("pkill -f '[t]3nokvm-probe' 2>/dev/null || true", { timeoutMs: 4000 });
         trials.push({ backend, status: "fail", evidence: String(err) });
       }
     }
@@ -433,6 +434,10 @@ export async function runMacVerificationSuite(
   return { report, jsonPath, markdownPath };
 }
 
+function escapeTableCell(input: string): string {
+  return input.replace(/\r?\n/g, " ").replace(/\|/g, "\\|");
+}
+
 export function formatReportMarkdown(report: VerificationReport): string {
   const lines = [
     `# t3nokvm macOS Verification Report`,
@@ -447,7 +452,7 @@ export function formatReportMarkdown(report: VerificationReport): string {
 
   for (const r of report.results) {
     lines.push(
-      `| ${r.title} (\`${r.id}\`) | **${r.status.toUpperCase()}** | ${r.durationMs}ms | ${r.evidence.replace(/\|/g, "\\|")} |`,
+      `| ${r.title} (\`${r.id}\`) | **${r.status.toUpperCase()}** | ${r.durationMs}ms | ${escapeTableCell(r.evidence)} |`,
     );
   }
 
@@ -458,7 +463,7 @@ export function formatReportMarkdown(report: VerificationReport): string {
       lines.push("", `### ${r.title}`);
       lines.push("| Backend | Status | Evidence |", "| --- | --- | --- |");
       for (const t of r.backendTrials!) {
-        lines.push(`| \`${t.backend}\` | **${t.status.toUpperCase()}** | ${t.evidence.replace(/\|/g, "\\|")} |`);
+        lines.push(`| \`${t.backend}\` | **${t.status.toUpperCase()}** | ${escapeTableCell(t.evidence)} |`);
       }
     }
   }

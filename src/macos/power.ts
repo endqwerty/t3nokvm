@@ -18,7 +18,7 @@ export async function inspectMacPowerCapabilities(
     'echo "MODEL=$(sysctl -n hw.model 2>/dev/null || echo unknown)"',
     'if pmset -g batt 2>/dev/null | grep -qi "InternalBattery"; then echo "HAS_BATTERY=true"; else echo "HAS_BATTERY=false"; fi',
     'echo "PMSET_CAP=$(pmset -g cap 2>/dev/null | tr "\\n" " ")"',
-    'echo "PMSET_CUR=$(pmset -g custom 2>/dev/null | grep -E "autorestart|womp" | tr "\\n" ";")"',
+    'echo "PMSET_CUR=$(pmset -g custom 2>/dev/null | awk \'/^AC Power:/{ac=1; next} /^[A-Za-z].*Power:/{ac=0} ac && ($1==\"autorestart\" || $1==\"womp\"){printf \"%s %s;\", $1, $2}\')"',
     'echo "FREEZE=$(sudo -n systemsetup -getrestartfreeze 2>&1 || echo requires-sudo)"',
     'echo "MAC_EN0=$(ifconfig en0 2>/dev/null | awk \'/ether/{print $2; exit}\')"',
   ].join("; ");

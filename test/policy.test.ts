@@ -80,4 +80,17 @@ describe("PolicyEngine and AuditLogger", () => {
     expect(raw).not.toContain("SuperSecretPassword123");
     expect(raw).toContain("[REDACTED]");
   });
+
+  it("rejects non-finite or non-positive lease durations and uses hex entropy IDs", () => {
+    const dir = makeTempDir();
+    const policy = new PolicyEngine("owner-approved", join(dir, "KILL"), join(dir, "leases.json"));
+    expect(() =>
+      policy.grantLease({ capabilities: ["input"], target: "mac", durationSeconds: Number.POSITIVE_INFINITY }),
+    ).toThrow(/durationSeconds/);
+    expect(() =>
+      policy.grantLease({ capabilities: ["input"], target: "mac", durationSeconds: 0 }),
+    ).toThrow(/durationSeconds/);
+    const lease = policy.grantLease({ capabilities: ["input"], target: "mac", durationSeconds: 60 });
+    expect(lease.id).toMatch(/^lease_\d+_[0-9a-f]{12}$/);
+  });
 });

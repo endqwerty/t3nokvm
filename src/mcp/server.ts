@@ -104,6 +104,78 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
     return { config, exec: new TargetExecutor(target), audit, policy };
   }
 
+  async function guardProtectedInput(
+    action: string,
+    targetId: string | undefined,
+    explicitProtected: boolean | undefined,
+    metadata: Record<string, unknown>,
+  ): Promise<{ exec: TargetExecutor; detected: boolean }> {
+    const config = getConfig();
+    const target = resolveTarget(config, targetId);
+    const policy = new PolicyEngine(
+      config.policyMode,
+      getKillSwitchPath(config),
+      getLeasesPath(config),
+    );
+    const audit = new AuditLogger(getAuditLogPath(config));
+    const exec = new TargetExecutor(target);
+
+    if (policy.isKilled() || config.policyMode === "observe") {
+      const preDecision = policy.evaluate("input", target.id);
+      audit.record({
+        actor,
+        target: target.id,
+        action,
+        capability: explicitProtected ? "protected-prompt" : "input",
+        decision: "deny",
+        reason: preDecision.reason,
+        metadata: { ...metadata, protectedContext: Boolean(explicitProtected) },
+      });
+      throw new Error(`Policy denied "${action}": ${preDecision.reason}`);
+    }
+
+    let detected = explicitProtected === true;
+    let probeFailed = false;
+    if (!detected) {
+      try {
+        detected = (await inspectActivePrompts(exec)).hasProtectedPrompt;
+      } catch {
+        detected = true;
+        probeFailed = true;
+      }
+    }
+
+    const capability: Capability = detected ? "protected-prompt" : "input";
+    const decision = policy.evaluate(capability, target.id);
+    const eventMeta = {
+      ...metadata,
+      protectedContext: detected,
+      ...(probeFailed ? { promptProbeFailedClosed: true } : {}),
+    };
+    if (!decision.allowed) {
+      audit.record({
+        actor,
+        target: target.id,
+        action,
+        capability,
+        decision: "deny",
+        reason: decision.reason,
+        metadata: eventMeta,
+      });
+      throw new Error(`Policy denied "${action}": ${decision.reason}`);
+    }
+    audit.record({
+      actor,
+      target: target.id,
+      action,
+      capability,
+      decision: "allow",
+      reason: decision.reason,
+      metadata: eventMeta,
+    });
+    return { exec, detected };
+  }
+
   // 1. mac_status
   server.tool(
     "mac_status",
@@ -230,24 +302,19 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
         .describe("Set true when clicking a macOS TCC, Keychain, SecurityAgent, or System Settings security prompt"),
     },
     async ({ target, x, y, button, clickCount, backend, coordinateSpace, isProtectedPrompt }) => {
-      const config = getConfig();
-      const targetCfg = resolveTarget(config, target);
-      const probeExec = new TargetExecutor(targetCfg);
-      const detected = isProtectedPrompt
-        ? true
-        : (await inspectActivePrompts(probeExec).catch(() => ({ hasProtectedPrompt: false })))
-            .hasProtectedPrompt;
-
-      const cap: Capability = detected ? "protected-prompt" : "input";
-      const { exec } = guard(cap, "mac_click", target, {
-        x,
-        y,
-        button: button ?? "left",
-        clickCount: clickCount ?? 1,
-        backend: backend ?? "auto",
-        coordinateSpace: coordinateSpace ?? "logical",
-        protectedContext: detected,
-      });
+      const { exec, detected } = await guardProtectedInput(
+        "mac_click",
+        target,
+        isProtectedPrompt,
+        {
+          x,
+          y,
+          button: button ?? "left",
+          clickCount: clickCount ?? 1,
+          backend: backend ?? "auto",
+          coordinateSpace: coordinateSpace ?? "logical",
+        },
+      );
 
       const res = await performClick(exec, {
         x,
@@ -316,17 +383,21 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
       isProtectedPrompt: z.boolean().optional(),
     },
     async ({ target, text, pressEnter, backend, isProtectedPrompt }) => {
-      const cap: Capability = isProtectedPrompt ? "protected-prompt" : "input";
-      const { exec } = guard(cap, "mac_type", target, {
-        length: text.length,
-        pressEnter: Boolean(pressEnter),
-        backend: backend ?? "auto",
-      });
+      const { exec, detected } = await guardProtectedInput(
+        "mac_type",
+        target,
+        isProtectedPrompt,
+        {
+          length: text.length,
+          pressEnter: Boolean(pressEnter),
+          backend: backend ?? "auto",
+        },
+      );
       const res = await performTypeText(exec, {
         text,
         pressEnter,
         backend,
-        isProtectedContext: Boolean(isProtectedPrompt),
+        isProtectedContext: detected,
       });
       return {
         content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
@@ -345,12 +416,16 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
       isProtectedPrompt: z.boolean().optional(),
     },
     async ({ target, shortcut, backend, isProtectedPrompt }) => {
-      const cap: Capability = isProtectedPrompt ? "protected-prompt" : "input";
-      const { exec } = guard(cap, "mac_key", target, { shortcut, backend });
+      const { exec, detected } = await guardProtectedInput(
+        "mac_key",
+        target,
+        isProtectedPrompt,
+        { shortcut, backend },
+      );
       const res = await performKeyShortcut(exec, {
         shortcut,
         backend,
-        isProtectedContext: Boolean(isProtectedPrompt),
+        isProtectedContext: detected,
       });
       return {
         content: [{ type: "text", text: JSON.stringify(res, null, 2) }],

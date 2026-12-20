@@ -85,49 +85,63 @@ export async function inspectActivePrompts(
   const res = await exec.execShell(`python3 -c ${shellQuote(py)}`, {
     timeoutMs: 8000,
   });
+  if (res.exitCode !== 0) {
+    throw new Error(
+      `Prompt inspection failed (exit ${res.exitCode}): ${res.stderr.trim() || res.stdout.trim()}`,
+    );
+  }
+
+  let raw: unknown;
+  try {
+    raw = JSON.parse(res.stdout.trim()) as unknown;
+  } catch (err) {
+    throw new Error(
+      `Prompt inspection returned invalid JSON: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  if (!Array.isArray(raw)) {
+    const errMsg =
+      raw && typeof raw === "object" && "error" in raw
+        ? String((raw as { error: unknown }).error)
+        : "unexpected payload";
+    throw new Error(`Prompt inspection failed: ${errMsg}`);
+  }
 
   const prompts: DetectedPrompt[] = [];
-  try {
-    const raw = JSON.parse(res.stdout.trim() || "[]") as unknown;
-    if (Array.isArray(raw)) {
-      for (const item of raw as Array<{
-        ownerName: string;
-        windowTitle: string;
-        pid: number;
-        layer: number;
-        bounds: { x: number; y: number; width: number; height: number };
-      }>) {
-        let kind: DetectedPrompt["kind"] | null =
-          PROTECTED_OWNERS[item.ownerName] ?? null;
-        if (
-          !kind &&
-          (item.ownerName === "System Settings" || item.ownerName === "System Preferences") &&
-          /Privacy|Security|Accessibility|Screen|Disk|Extensions/i.test(item.windowTitle)
-        ) {
-          kind = "system-settings-privacy";
-        }
-        if (kind === "security-agent" && /keychain/i.test(item.windowTitle)) {
-          kind = "keychain";
-        }
-        // Ignore background loginwindow wallpaper layers (layer < 0)
-        if (kind === "loginwindow" && item.layer < 0) {
-          continue;
-        }
-        if (kind) {
-          prompts.push({
-            kind,
-            ownerName: item.ownerName,
-            windowTitle: item.windowTitle,
-            pid: item.pid,
-            bounds: item.bounds,
-            buttons: [],
-            requiresElevatedBackend: true,
-          });
-        }
-      }
+  for (const item of raw as Array<{
+    ownerName: string;
+    windowTitle: string;
+    pid: number;
+    layer: number;
+    bounds: { x: number; y: number; width: number; height: number };
+  }>) {
+    let kind: DetectedPrompt["kind"] | null =
+      PROTECTED_OWNERS[item.ownerName] ?? null;
+    if (
+      !kind &&
+      (item.ownerName === "System Settings" || item.ownerName === "System Preferences") &&
+      /Privacy|Security|Accessibility|Screen|Disk|Extensions/i.test(item.windowTitle)
+    ) {
+      kind = "system-settings-privacy";
     }
-  } catch {
-    // Return empty prompt list if Quartz isn't available in Python environment
+    if (kind === "security-agent" && /keychain/i.test(item.windowTitle)) {
+      kind = "keychain";
+    }
+    // Ignore background loginwindow wallpaper layers (layer < 0)
+    if (kind === "loginwindow" && item.layer < 0) {
+      continue;
+    }
+    if (kind) {
+      prompts.push({
+        kind,
+        ownerName: item.ownerName,
+        windowTitle: item.windowTitle,
+        pid: item.pid,
+        bounds: item.bounds,
+        buttons: [],
+        requiresElevatedBackend: true,
+      });
+    }
   }
 
   return {

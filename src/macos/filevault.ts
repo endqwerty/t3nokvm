@@ -3,6 +3,11 @@ import { resolveSecret } from "../security/secrets.js";
 import { buildSshBaseArgs, runCommand } from "../transport/ssh.js";
 import { TargetExecutor } from "../transport/target.js";
 
+function scrubSecret(text: string, secret: string): string {
+  if (!secret || secret.length < 3) return text;
+  return text.split(secret).join("[REDACTED]");
+}
+
 export interface FileVaultStatus {
   enabled: boolean;
   supportsAuthRestart: boolean;
@@ -99,7 +104,13 @@ export async function triggerAuthenticatedReboot(
     "</dict></plist>",
   ].join("");
 
-  const delayFlag = delayMinutes > 0 ? `-delayminutes ${Math.round(delayMinutes)}` : "";
+  const delayFlag = (() => {
+    if (!Number.isFinite(delayMinutes) || delayMinutes < 0 || delayMinutes > 60) {
+      throw new Error(`Invalid delayMinutes ${delayMinutes}: expected integer between 0 and 60.`);
+    }
+    const rounded = Math.round(delayMinutes);
+    return rounded > 0 ? `-delayminutes ${rounded}` : "";
+  })();
   const res = await exec.execShell(
     `sudo -n fdesetup authrestart -inputplist ${delayFlag}`,
     { stdin: plist, timeoutMs: 15000 },
@@ -107,7 +118,7 @@ export async function triggerAuthenticatedReboot(
 
   return {
     ok: res.exitCode === 0,
-    output: (res.stdout + "\n" + res.stderr).trim(),
+    output: scrubSecret((res.stdout + "\n" + res.stderr).trim(), password),
   };
 }
 
@@ -172,29 +183,39 @@ export async function unlockPrebootFileVaultOverSsh(
     "pw = sys.stdin.read()",
     "master, slave = pty.openpty()",
     "strict_opt = 'StrictHostKeyChecking=yes' if sys.argv[3] == 'strict' else 'StrictHostKeyChecking=accept-new'",
-    "cmd = ['ssh', '-tt', '-o', strict_opt, '-o', 'ConnectTimeout=10', '-p', sys.argv[1], sys.argv[2]]",
+    "cmd = ['ssh', '-tt', '-o', strict_opt, '-o', 'ConnectTimeout=10', '-p', sys.argv[1]]",
+    "if sys.argv[4]: cmd.extend(['-i', sys.argv[4]])",
+    "cmd.extend(['--', sys.argv[2]])",
     "proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, close_fds=True)",
     "os.close(slave)",
     "buf = b''",
     "sent = False",
     "deadline = time.time() + 25",
-    "while time.time() < deadline:",
-    "    r, _, _ = select.select([master], [], [], 0.5)",
-    "    if master in r:",
+    "try:",
+    "    while time.time() < deadline:",
+    "        r, _, _ = select.select([master], [], [], 0.5)",
+    "        if master in r:",
+    "            try:",
+    "                chunk = os.read(master, 4096)",
+    "            except OSError:",
+    "                break",
+    "            if not chunk: break",
+    "            buf += chunk",
+    "            lower = buf.lower()",
+    "            if not sent and (b'password:' in lower or b'passphrase' in lower):",
+    "                os.write(master, (pw + '\\n').encode('utf-8'))",
+    "                sent = True",
+    "            if b'successfully unlocked' in lower:",
+    "                break",
+    "        if proc.poll() is not None: break",
+    "finally:",
+    "    os.close(master)",
+    "    if proc.poll() is None:",
+    "        proc.terminate()",
     "        try:",
-    "            chunk = os.read(master, 4096)",
-    "        except OSError:",
-    "            break",
-    "        if not chunk: break",
-    "        buf += chunk",
-    "        lower = buf.lower()",
-    "        if not sent and (b'password:' in lower or b'passphrase' in lower):",
-    "            os.write(master, (pw + '\\n').encode('utf-8'))",
-    "            sent = True",
-    "        if b'successfully unlocked' in lower:",
-    "            break",
-    "    if proc.poll() is not None: break",
-    "os.close(master)",
+    "            proc.wait(timeout=2)",
+    "        except subprocess.TimeoutExpired:",
+    "            proc.kill()",
     "text = buf.decode('utf-8', 'replace')",
     "print(text)",
     "sys.exit(0 if 'successfully unlocked' in text.lower() else 1)",
@@ -204,7 +225,14 @@ export async function unlockPrebootFileVaultOverSsh(
   const pythonBin = process.platform === "win32" ? "python" : "python3";
   const unlock = await runCommand(
     pythonBin,
-    ["-c", pyScript, String(target.sshPort), dest, target.sshHostKeyStrict ? "strict" : "accept-new"],
+    [
+      "-c",
+      pyScript,
+      String(target.sshPort),
+      dest,
+      target.sshHostKeyStrict ? "strict" : "accept-new",
+      target.sshIdentityFile ?? "",
+    ],
     { stdin: password, timeoutMs: 30000 },
   );
 
@@ -217,6 +245,6 @@ export async function unlockPrebootFileVaultOverSsh(
 
   return {
     state: "failed",
-    message: `Pre-boot FileVault unlock failed on ${target.host}: ${(unlock.stdout + " " + unlock.stderr).trim()}`,
+    message: `Pre-boot FileVault unlock failed on ${target.host}: ${scrubSecret((unlock.stdout + " " + unlock.stderr).trim(), password)}`,
   };
 }

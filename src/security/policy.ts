@@ -1,6 +1,23 @@
-import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname } from "node:path";
 import type { PolicyMode } from "../config/schema.js";
+
+function writeFileAtomic0600(filePath: string, content: string): void {
+  mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
+  const tmpPath = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  writeFileSync(tmpPath, content, { mode: 0o600 });
+  chmodSync(tmpPath, 0o600);
+  renameSync(tmpPath, filePath);
+}
 
 export type Capability =
   | "observe"
@@ -51,11 +68,9 @@ export class PolicyEngine {
   }
 
   engageKillSwitch(reason = "Owner engaged kill switch"): void {
-    mkdirSync(dirname(this.killSwitchFile), { recursive: true });
-    writeFileSync(
+    writeFileAtomic0600(
       this.killSwitchFile,
       JSON.stringify({ killedAt: new Date().toISOString(), reason }) + "\n",
-      { mode: 0o600 },
     );
   }
 
@@ -84,10 +99,15 @@ export class PolicyEngine {
     grantedBy?: string;
     reason?: string;
   }): CapabilityLease {
+    if (!Number.isFinite(input.durationSeconds) || input.durationSeconds <= 0) {
+      throw new Error(
+        `Invalid lease durationSeconds ${input.durationSeconds}: expected a finite positive number.`,
+      );
+    }
     const now = new Date();
     const active = this.listActiveLeases(now);
     const lease: CapabilityLease = {
-      id: `lease_${now.getTime()}_${Math.random().toString(36).slice(2, 8)}`,
+      id: `lease_${now.getTime()}_${randomBytes(6).toString("hex")}`,
       capabilities: input.capabilities,
       target: input.target,
       grantedBy: input.grantedBy ?? "owner-cli",
@@ -96,16 +116,13 @@ export class PolicyEngine {
       reason: input.reason,
     };
     active.push(lease);
-    mkdirSync(dirname(this.leasesFile), { recursive: true });
-    writeFileSync(this.leasesFile, JSON.stringify(active, null, 2) + "\n", {
-      mode: 0o600,
-    });
+    writeFileAtomic0600(this.leasesFile, JSON.stringify(active, null, 2) + "\n");
     return lease;
   }
 
   revokeAllLeases(): void {
     if (existsSync(this.leasesFile)) {
-      writeFileSync(this.leasesFile, "[]\n", { mode: 0o600 });
+      writeFileAtomic0600(this.leasesFile, "[]\n");
     }
   }
 

@@ -11,13 +11,18 @@ export async function pullMacClipboard(
   exec: TargetExecutor,
   maxBytes = MAX_CLIPBOARD_BYTES,
 ): Promise<{ ok: boolean; text: string; truncated: boolean }> {
+  const limit = Number.isFinite(maxBytes)
+    ? Math.max(0, Math.min(Math.floor(maxBytes), MAX_CLIPBOARD_BYTES))
+    : MAX_CLIPBOARD_BYTES;
   const py = [
-    "import subprocess, sys",
+    "import json, subprocess, sys",
     "try:",
     "    r = subprocess.run(['pbpaste'], timeout=2, capture_output=True)",
     "    if r.returncode != 0: sys.exit(r.returncode)",
-    `    data = r.stdout[:${Math.min(maxBytes, MAX_CLIPBOARD_BYTES)}]`,
-    "    sys.stdout.buffer.write(data)",
+    `    limit = ${limit}`,
+    "    truncated = len(r.stdout) > limit",
+    "    text = r.stdout[:limit].decode('utf-8', errors='replace')",
+    "    print(json.dumps({'text': text, 'truncated': truncated}))",
     "except subprocess.TimeoutExpired:",
     "    sys.stderr.write('pboard timed out after 2s (pasteboard service may be hung)')",
     "    sys.exit(124)",
@@ -27,8 +32,8 @@ export async function pullMacClipboard(
   if (res.exitCode !== 0) {
     throw new Error(`Clipboard pull failed: ${res.stderr.trim() || `exit ${res.exitCode}`}`);
   }
-  const truncated = Buffer.byteLength(res.stdout, "utf8") >= Math.min(maxBytes, MAX_CLIPBOARD_BYTES);
-  return { ok: true, text: res.stdout, truncated };
+  const parsed = JSON.parse(res.stdout) as { text: string; truncated: boolean };
+  return { ok: true, text: parsed.text, truncated: parsed.truncated };
 }
 
 export async function pushMacClipboard(

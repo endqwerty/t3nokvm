@@ -1,4 +1,4 @@
-import type { TargetExecutor } from "../transport/target.js";
+import { shellQuote, type TargetExecutor } from "../transport/target.js";
 
 export interface MacHealthReport {
   hostname: string;
@@ -33,9 +33,10 @@ export async function inspectMacHealth(exec: TargetExecutor): Promise<MacHealthR
     'if python3 -c "import subprocess, sys; r = subprocess.run([\'pbpaste\'], timeout=2, capture_output=True); sys.exit(r.returncode)" 2>/dev/null; then echo "PBOARD_OK=true"; else echo "PBOARD_OK=false"; fi',
     'echo "RESTORE_STATE=$(defaults read /Library/Preferences/com.apple.RemoteManagement RestoreMachineState 2>/dev/null || echo unset)"',
     'if systemextensionsctl list 2>/dev/null | grep -q "Karabiner-DriverKit-VirtualHIDDevice.*activated enabled"; then echo "KARABINER_ACTIVE=true"; else echo "KARABINER_ACTIVE=false"; fi',
-    `if [ -x "${helperPath}" ]; then echo "HELPER_OK=true"; else echo "HELPER_OK=false"; fi`,
-    `if [ -x "${vhidPath}" ]; then echo "VHID_OK=true"; else echo "VHID_OK=false"; fi`,
-    'if ioreg -n Root -d1 -a 2>/dev/null | grep -A1 CGSSessionScreenIsLocked | grep -q "<true/>"; then echo "SCREEN_LOCKED=true"; else echo "SCREEN_LOCKED=false"; fi',
+    `if [ -x ${shellQuote(helperPath)} ]; then echo "HELPER_OK=true"; else echo "HELPER_OK=false"; fi`,
+    `if [ -x ${shellQuote(vhidPath)} ]; then echo "VHID_OK=true"; else echo "VHID_OK=false"; fi`,
+    `LOCK_PY=${shellQuote("import plistlib, subprocess, sys\ntry:\n    raw = subprocess.check_output(['ioreg', '-n', 'Root', '-d1', '-a'], timeout=3)\n    d = plistlib.loads(raw)\n    users = d.get('IOConsoleUsers') or []\n    if not users:\n        print('unknown')\n    else:\n        target = next((u for u in users if u.get('kCGSSessionOnConsoleKey')), users[0])\n        print('true' if bool(target.get('CGSSessionScreenIsLocked', False)) else 'false')\nexcept Exception:\n    print('unknown')")}`,
+    'echo "SCREEN_LOCKED=$(python3 -c "$LOCK_PY" 2>/dev/null || echo unknown)"',
   ].join("; ");
 
   const res = await exec.execShell(script, { timeoutMs: 12000 });
@@ -133,13 +134,15 @@ export async function recoverMacServices(
 
   if (options.restartScreenSharing) {
     const r = await exec.execShell(
-      "sudo -n launchctl kickstart -k system/com.apple.screensharing 2>&1 || killall ScreenSharingAgent 2>&1 || true",
+      "sudo -n launchctl kickstart -k system/com.apple.screensharing 2>&1 || killall ScreenSharingAgent 2>&1",
       { timeoutMs: 10000 },
     );
     if (r.exitCode === 0) {
       recovered.push("Restarted com.apple.screensharing / ScreenSharingAgent");
     } else {
-      warnings.push(`Screen Sharing restart needed sudo or failed: ${r.stderr.trim()}`);
+      warnings.push(
+        `Screen Sharing restart needed sudo or failed: ${(r.stdout + " " + r.stderr).trim()}`,
+      );
     }
   }
 
@@ -152,7 +155,7 @@ export async function recoverMacServices(
       recovered.push("Set com.apple.RemoteManagement RestoreMachineState = NO");
     } else {
       warnings.push(
-        `Could not write RestoreMachineState (requires passwordless sudo or owner setup): ${r.stderr.trim()}`,
+        `Could not write RestoreMachineState (requires passwordless sudo or owner setup): ${(r.stdout + " " + r.stderr).trim()}`,
       );
     }
   }

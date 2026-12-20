@@ -8,6 +8,12 @@ import Foundation
 /// 3. Optionally monitors network reachability (`--wifi-heal`) against the active default
 ///    gateway and bounces the Wi-Fi interface after sustained loss (with 120s cooldown)
 ///    to rescue wedged macOS Wi-Fi stacks without hardware intervention.
+private struct WatchdogLogEvent: Codable {
+    let timestamp: String
+    let event: String
+    let detail: String
+}
+
 enum AquaWatchdog {
     static func run(
         intervalSeconds: Double,
@@ -21,11 +27,15 @@ enum AquaWatchdog {
     ) -> Never {
         var virtualDisplayRef: NSObject? = nil
         if enableVirtualDisplay {
-            virtualDisplayRef = try? VirtualDisplayHost.createRetainedDisplay(
-                width: displayWidth,
-                height: displayHeight,
-                hiDpi: hiDpi
-            )
+            do {
+                virtualDisplayRef = try VirtualDisplayHost.createRetainedDisplay(
+                    width: displayWidth,
+                    height: displayHeight,
+                    hiDpi: hiDpi
+                )
+            } catch {
+                logEvent("virtual_display_error", detail: error.localizedDescription)
+            }
         }
 
         let wifiDevice = wifiDeviceOverride ?? detectWifiDevice() ?? "en0"
@@ -117,7 +127,7 @@ enum AquaWatchdog {
     }
 
     private static func probeNetwork(host: String, timeoutSeconds: Double) -> Bool {
-        return runQuickProcess("/sbin/ping", ["-c", "1", "-W", "500", host], timeoutSeconds: timeoutSeconds) == 0
+        return runQuickProcess("/sbin/ping", ["-c", "1", "-W", "500", "--", host], timeoutSeconds: timeoutSeconds) == 0
     }
 
     private static func detectDefaultGateway() -> String? {
@@ -157,6 +167,11 @@ enum AquaWatchdog {
         proc.standardOutput = pipe
         proc.standardError = FileHandle.nullDevice
 
+        final class DataBox: @unchecked Sendable {
+            var data = Data()
+        }
+        let box = DataBox()
+        let readGroup = DispatchGroup()
         let sema = DispatchSemaphore(value: 0)
         proc.terminationHandler = { _ in sema.signal() }
 
@@ -166,13 +181,24 @@ enum AquaWatchdog {
             return nil
         }
 
+        readGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            box.data = pipe.fileHandleForReading.readDataToEndOfFile()
+            readGroup.leave()
+        }
+
         if sema.wait(timeout: .now() + timeoutSeconds) == .timedOut {
             proc.terminate()
+            usleep(50_000)
+            if proc.isRunning {
+                kill(proc.processIdentifier, SIGKILL)
+            }
+            _ = readGroup.wait(timeout: .now() + 0.5)
             return nil
         }
+        _ = readGroup.wait(timeout: .now() + 0.5)
         guard proc.terminationStatus == 0 else { return nil }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        return String(data: data, encoding: .utf8)
+        return String(data: box.data, encoding: .utf8)
     }
 
     private static func runQuickProcess(_ path: String, _ args: [String], timeoutSeconds: Double) -> Int32 {
@@ -205,7 +231,12 @@ enum AquaWatchdog {
 
     private static func logEvent(_ event: String, detail: String) {
         let ts = ISO8601DateFormatter().string(from: Date())
-        print("{\"timestamp\":\"\(ts)\",\"event\":\"\(event)\",\"detail\":\"\(detail)\"}")
-        fflush(stdout)
+        let payload = WatchdogLogEvent(timestamp: ts, event: event, detail: detail)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        if let data = try? encoder.encode(payload), let line = String(data: data, encoding: .utf8) {
+            print(line)
+            fflush(stdout)
+        }
     }
 }

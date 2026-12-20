@@ -9,11 +9,20 @@ export interface KeychainStatus {
   rawSettings: string;
 }
 
+function shellKeychainPath(kc: string): string {
+  return kc.startsWith("~/") ? `"$HOME/"${shellQuote(kc.slice(2))}` : shellQuote(kc);
+}
+
+function scrubSecret(text: string, secret: string): string {
+  if (!secret || secret.length < 3) return text;
+  return text.split(secret).join("[REDACTED]");
+}
+
 export async function getKeychainStatus(exec: TargetExecutor): Promise<KeychainStatus> {
   const kc = exec.target.keychainPath;
   const res = await exec.execShell(
     [
-      `KC=${kc.startsWith("~/") ? `"$HOME/${kc.slice(2)}"` : shellQuote(kc)}`,
+      `KC=${shellKeychainPath(kc)}`,
       'SETTINGS=$(security show-keychain-info "$KC" 2>&1); RC=$?',
       'echo "SETTINGS=$SETTINGS"',
       'if [ "$RC" -eq 0 ]; then echo "UNLOCKED=true"; else echo "UNLOCKED=false"; fi',
@@ -75,7 +84,7 @@ export async function unlockKeychain(
   if (nativeRes.exitCode !== 127) {
     return {
       unlocked: false,
-      message: `Native keychain-unlock failed: ${(nativeRes.stdout + " " + nativeRes.stderr).trim()}`,
+      message: `Native keychain-unlock failed: ${scrubSecret((nativeRes.stdout + " " + nativeRes.stderr).trim(), password)}`,
     };
   }
 
@@ -98,7 +107,7 @@ export async function unlockKeychain(
   if (res.exitCode !== 0) {
     return {
       unlocked: false,
-      message: `Failed to unlock keychain: ${res.stderr.trim() || `exit ${res.exitCode}`}`,
+      message: `Failed to unlock keychain: ${scrubSecret(res.stderr.trim() || `exit ${res.exitCode}`, password)}`,
     };
   }
 
@@ -122,7 +131,7 @@ export async function hardenHeadlessKeychain(
 
   // Passing no -u/-l/-t flags disables both lock-on-sleep and inactivity auto-lock
   const resSettings = await exec.execShell(
-    `KC=${kc.startsWith("~/") ? `"$HOME/${kc.slice(2)}"` : shellQuote(kc)}; /usr/bin/security set-keychain-settings "$KC"`,
+    `KC=${shellKeychainPath(kc)}; /usr/bin/security set-keychain-settings "$KC"`,
     { timeoutMs: 10000 },
   );
 
@@ -159,7 +168,7 @@ export async function hardenHeadlessKeychain(
       actions.push("Configured key partition list (apple-tool:,apple:,codesign:)");
     } else {
       actions.push(
-        `Skipped/warned on set-key-partition-list: ${resPart.stderr.trim() || `exit ${resPart.exitCode}`}`,
+        `Skipped/warned on set-key-partition-list: ${scrubSecret(resPart.stderr.trim() || `exit ${resPart.exitCode}`, password)}`,
       );
     }
   }

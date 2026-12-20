@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync } from "node:fs";
+import { appendFileSync, chmodSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 
 export interface AuditEvent {
@@ -15,6 +15,29 @@ export interface AuditEvent {
 
 const SENSITIVE_KEY_PATTERN = /(pass(word|phrase)?|secret|token|credential|auth|key)/i;
 
+function scrubString(input: string, knownSecrets: string[]): string {
+  let sanitized = input;
+  for (const secret of knownSecrets) {
+    if (secret.length >= 3) {
+      sanitized = sanitized.split(secret).join("[REDACTED]");
+    }
+  }
+  return sanitized;
+}
+
+function redactValue(value: unknown, knownSecrets: string[]): unknown {
+  if (typeof value === "string") {
+    return scrubString(value, knownSecrets);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => redactValue(item, knownSecrets));
+  }
+  if (value && typeof value === "object") {
+    return redactMetadata(value as Record<string, unknown>, knownSecrets);
+  }
+  return value;
+}
+
 export function redactMetadata(
   input: Record<string, unknown> | undefined,
   knownSecrets: string[] = [],
@@ -26,19 +49,7 @@ export function redactMetadata(
       out[k] = "[REDACTED]";
       continue;
     }
-    if (typeof v === "string") {
-      let sanitized = v;
-      for (const secret of knownSecrets) {
-        if (secret.length >= 3) {
-          sanitized = sanitized.split(secret).join("[REDACTED]");
-        }
-      }
-      out[k] = sanitized;
-    } else if (v && typeof v === "object" && !Array.isArray(v)) {
-      out[k] = redactMetadata(v as Record<string, unknown>, knownSecrets);
-    } else {
-      out[k] = v;
-    }
+    out[k] = redactValue(v, knownSecrets);
   }
   return out;
 }
@@ -53,12 +64,16 @@ export class AuditLogger {
     const entry: AuditEvent = {
       timestamp: new Date().toISOString(),
       ...event,
+      reason: event.reason !== undefined ? scrubString(event.reason, knownSecrets) : undefined,
       metadata: redactMetadata(event.metadata, knownSecrets),
     };
-    mkdirSync(dirname(this.filePath), { recursive: true });
+    mkdirSync(dirname(this.filePath), { recursive: true, mode: 0o700 });
     appendFileSync(this.filePath, JSON.stringify(entry) + "\n", {
       mode: 0o600,
     });
+    try {
+      chmodSync(this.filePath, 0o600);
+    } catch {}
     return entry;
   }
 }

@@ -1,4 +1,12 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { T3NoKVMConfigSchema, type T3NoKVMConfig, type TargetConfig } from "./schema.js";
@@ -31,25 +39,34 @@ export function loadConfig(): T3NoKVMConfig {
   if (!existsSync(path)) {
     return T3NoKVMConfigSchema.parse({});
   }
-  const raw = JSON.parse(readFileSync(path, "utf8")) as unknown;
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readFileSync(path, "utf8")) as unknown;
+  } catch (err) {
+    throw new Error(
+      `Failed to parse t3nokvm config at ${path}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
   return T3NoKVMConfigSchema.parse(raw);
 }
 
 export function saveConfig(config: T3NoKVMConfig): void {
   const path = getConfigPath();
-  mkdirSync(dirname(path), { recursive: true });
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const validated = T3NoKVMConfigSchema.parse(config);
-  writeFileSync(path, JSON.stringify(validated, null, 2) + "\n", {
+  const tmpPath = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  writeFileSync(tmpPath, JSON.stringify(validated, null, 2) + "\n", {
     mode: 0o600,
   });
+  chmodSync(tmpPath, 0o600);
+  renameSync(tmpPath, path);
 }
 
 export function resolveTarget(config: T3NoKVMConfig, targetId?: string): TargetConfig {
   const id = targetId ?? config.defaultTarget;
-  const target = config.targets[id];
-  if (!target) {
+  if (!Object.hasOwn(config.targets, id)) {
     const known = Object.keys(config.targets).join(", ") || "(none)";
     throw new Error(`Unknown target "${id}". Configured targets: ${known}`);
   }
-  return target;
+  return config.targets[id]!;
 }

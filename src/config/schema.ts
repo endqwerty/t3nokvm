@@ -53,7 +53,7 @@ export type PowerPlugConfig = z.infer<typeof PowerPlugConfigSchema>;
 export const TargetConfigSchema = z.object({
   id: z.string().min(1).regex(/^[a-zA-Z0-9._-]+$/),
   mode: z.enum(["local", "ssh"]).default("local"),
-  host: z.string().default("127.0.0.1"),
+  host: z.string().min(1).default("127.0.0.1"),
   sshUser: z.string().optional(),
   sshPort: z.number().int().min(1).max(65535).default(22),
   sshIdentityFile: z.string().optional(),
@@ -61,7 +61,7 @@ export const TargetConfigSchema = z.object({
   macAddress: z.string().optional(),
   wolBroadcastAddress: z.string().optional(),
   powerPlug: PowerPlugConfigSchema.optional(),
-  rfbHost: z.string().default("127.0.0.1"),
+  rfbHost: z.string().min(1).default("127.0.0.1"),
   rfbPort: z.number().int().min(1).max(65535).default(5900),
   rfbTunnelOverSsh: z.boolean().default(true),
   rfbUsername: z.string().optional(),
@@ -96,6 +96,24 @@ export const T3NoKVMConfigSchema = z.object({
       preferredBackend: "auto",
     },
   }),
+}).superRefine((config, ctx) => {
+  const keys = Object.keys(config.targets);
+  if (keys.length > 0 && !Object.hasOwn(config.targets, config.defaultTarget)) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["defaultTarget"],
+      message: `defaultTarget "${config.defaultTarget}" is not defined in targets.`,
+    });
+  }
+  for (const [key, target] of Object.entries(config.targets)) {
+    if (target.id !== key) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["targets", key, "id"],
+        message: `Target key "${key}" must match target.id "${target.id}".`,
+      });
+    }
+  }
 });
 
 export type T3NoKVMConfig = z.infer<typeof T3NoKVMConfigSchema>;
