@@ -20,7 +20,9 @@ import { captureScreenshot } from "./macos/backends.js";
 import { getFileVaultStatus, unlockPrebootFileVaultOverSsh } from "./macos/filevault.js";
 import { inspectMacHealth, recoverMacServices } from "./macos/health.js";
 import { getKeychainStatus } from "./macos/keychain.js";
+import { inspectMacPowerCapabilities } from "./macos/power.js";
 import { startStdioMcpServer } from "./mcp/server.js";
+import { sendWakeOnLan } from "./power/wol.js";
 import { startWebUiServer } from "./ui/server.js";
 import { PolicyEngine, type Capability } from "./security/policy.js";
 import { TargetExecutor } from "./transport/target.js";
@@ -36,6 +38,8 @@ const ALL_CAPABILITIES: Capability[] = [
   "filevault",
   "service-recovery",
   "virtual-display",
+  "clipboard",
+  "power-cycle",
 ];
 
 function parseFlags(args: string[]): { positional: string[]; flags: Map<string, string> } {
@@ -82,6 +86,9 @@ Usage:
                                            Capture macOS screen over RFB (works at Lock Screen)
   t3nokvm recover [--target <id>] [--screensharing] [--restore-state]
                                            Heal hung pboard / Screen Sharing without rebooting
+  t3nokvm wol [--target <id>] [--mac <aa:bb:...>]
+                                           Send Wake-on-LAN magic packets to wake a sleeping Mac
+  t3nokvm power [--target <id>]            Inspect macOS power, autorestart, WoL, and freeze settings
   t3nokvm unlock-filevault [--target <id>]   Unlock macOS 26+ Apple Silicon FileVault over pre-boot SSH
   t3nokvm verify [--target <id>] [--out <dir>] [--include-destructive]
                                            Run empirical macOS prompt & capability verification suite
@@ -109,9 +116,12 @@ async function main(): Promise<void> {
       targetId: flags.get("target"),
       host: flags.get("host") ?? "127.0.0.1",
       port: Number.parseInt(flags.get("port") ?? "4777", 10),
+      ownerToken: flags.get("token"),
     });
-    console.log(`t3nokvm Web KVM & Owner Approval Console running at ${ui.url}`);
-    console.log("Open this URL in T3 Code's preview browser panel or a local browser. Press Ctrl+C to stop.");
+    console.log(`t3nokvm Web KVM & Owner Approval Console listening at ${ui.url}`);
+    console.log(`Authenticated Owner URL (open in T3 Code preview or browser):`);
+    console.log(`  ${ui.authUrl}`);
+    console.log("Press Ctrl+C to stop.");
     await new Promise(() => {});
   }
 
@@ -158,6 +168,7 @@ async function main(): Promise<void> {
       sshUser: user,
       sshPort: Number.parseInt(flags.get("ssh-port") ?? "22", 10),
       sshIdentityFile: flags.get("ssh-key"),
+      sshHostKeyStrict: false,
       rfbHost: "127.0.0.1",
       rfbPort: Number.parseInt(flags.get("rfb-port") ?? "5900", 10),
       rfbTunnelOverSsh: mode === "ssh",
@@ -275,6 +286,25 @@ async function main(): Promise<void> {
         ? Number.parseInt(flags.get("keep-awake")!, 10)
         : undefined,
     });
+    console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+
+  if (cmd === "wol") {
+    const mac = flags.get("mac") ?? target.macAddress;
+    if (!mac) {
+      throw new Error(`No MAC address provided (--mac) or configured on target "${target.id}".`);
+    }
+    const res = await sendWakeOnLan({
+      macAddress: mac,
+      broadcastAddress: flags.get("broadcast") ?? target.wolBroadcastAddress,
+    });
+    console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+
+  if (cmd === "power") {
+    const res = await inspectMacPowerCapabilities(exec);
     console.log(JSON.stringify(res, null, 2));
     return;
   }

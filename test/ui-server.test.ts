@@ -16,7 +16,7 @@ afterEach(() => {
 });
 
 describe("t3nokvm Web KVM & Owner Approval Console", () => {
-  it("serves console HTML and toggles owner leases and kill switch via HTTP API", async () => {
+  it("blocks unauthenticated requests (401) and allows owner-authenticated lease/kill operations", async () => {
     const dir = mkdtempSync(join(tmpdir(), "t3nokvm-ui-"));
     dirs.push(dir);
     process.env["T3NOKVM_CONFIG_DIR"] = dir;
@@ -40,15 +40,33 @@ describe("t3nokvm Web KVM & Owner Approval Console", () => {
 
     const ui = await startWebUiServer({ targetId: "mac", host: "127.0.0.1", port: 0 });
     try {
-      const htmlRes = await fetch(ui.url + "/");
+      // Unauthenticated access MUST be rejected with 401
+      const unauthHtml = await fetch(ui.url + "/");
+      expect(unauthHtml.status).toBe(401);
+
+      const unauthGrant = await fetch(ui.url + "/api/grant", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ minutes: 10 }),
+      });
+      expect(unauthGrant.status).toBe(401);
+
+      // Authenticated Bearer requests succeed
+      const authHeaders = {
+        Authorization: `Bearer ${ui.ownerToken}`,
+        "Content-Type": "application/json",
+      };
+
+      const htmlRes = await fetch(ui.url + "/", { headers: authHeaders });
       expect(htmlRes.status).toBe(200);
       const html = await htmlRes.text();
       expect(html).toContain("KILL SWITCH");
       expect(html).toContain("Brokered Unlock");
+      expect(html).toContain("/api/stream");
 
       const grantRes = await fetch(ui.url + "/api/grant", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: authHeaders,
         body: JSON.stringify({ minutes: 10 }),
       });
       expect(grantRes.status).toBe(200);
@@ -56,10 +74,18 @@ describe("t3nokvm Web KVM & Owner Approval Console", () => {
       expect(grantData.ok).toBe(true);
       expect(grantData.lease.id).toMatch(/^lease_/);
 
-      const killRes = await fetch(ui.url + "/api/kill", { method: "POST" });
+      // Kill switch terminates active control and blocks mutating routes (423)
+      const killRes = await fetch(ui.url + "/api/kill", { method: "POST", headers: authHeaders });
       expect(killRes.status).toBe(200);
 
-      const unkillRes = await fetch(ui.url + "/api/unkill", { method: "POST" });
+      const blockedClick = await fetch(ui.url + "/api/pointer", {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ x: 10, y: 10, mask: 1 }),
+      });
+      expect(blockedClick.status).toBe(423);
+
+      const unkillRes = await fetch(ui.url + "/api/unkill", { method: "POST", headers: authHeaders });
       expect(unkillRes.status).toBe(200);
     } finally {
       await ui.close();

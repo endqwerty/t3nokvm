@@ -48,11 +48,14 @@ describe("T3NoKVM T3 Code MCP Server", () => {
     const toolNames = tools.map((t) => t.name).sort();
     expect(toolNames).toEqual([
       "mac_click",
+      "mac_clipboard",
       "mac_filevault_unlock",
       "mac_inspect_prompts",
       "mac_key",
       "mac_keychain_unlock",
       "mac_move",
+      "mac_power_cycle",
+      "mac_power_status",
       "mac_recover_services",
       "mac_screenshot",
       "mac_scroll",
@@ -61,6 +64,7 @@ describe("T3NoKVM T3 Code MCP Server", () => {
       "mac_unlock_session",
       "mac_verify_prompts",
       "mac_virtual_display",
+      "mac_wake_on_lan",
     ]);
 
     // Calling an elevated tool without an owner lease must be denied cleanly
