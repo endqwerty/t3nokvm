@@ -45,39 +45,12 @@ export const VERIFICATION_SCENARIOS: VerificationScenario[] = [
     requiresInteractiveMacSession: true,
   },
   {
-    id: "tcc-automation-prompt",
-    title: "TCC Privacy / Automation consent prompt (CoreServicesUIAgent)",
-    category: "protected-prompt",
-    description:
-      "Spawns a real TCC consent dialog and empirically tests click delivery across cgevent, rfb (screensharingd), and driverkit (Karabiner VirtualHIDDevice).",
-    automated: true,
-    requiresInteractiveMacSession: true,
-  },
-  {
-    id: "keychain-modal-prompt",
-    title: "Keychain Access modal prompt (Always Allow / Allow / Deny)",
-    category: "protected-prompt",
-    description:
-      "Triggers a real Keychain access prompt and empirically measures whether cgevent, rfb, and driverkit clicks are accepted or dropped by macOS.",
-    automated: true,
-    requiresInteractiveMacSession: true,
-  },
-  {
     id: "security-agent-admin-prompt",
     title: "SecurityAgent admin authentication prompt",
     category: "protected-prompt",
     description:
       "Spawns an AuthorizationHost/SecurityAgent password sheet (osascript with administrator privileges), verifies visibility in RFB vs ScreenCaptureKit and input acceptance across backends.",
     automated: true,
-    requiresInteractiveMacSession: true,
-  },
-  {
-    id: "system-settings-privacy-toggle",
-    title: "System Settings -> Privacy & Security toggle",
-    category: "protected-prompt",
-    description:
-      "Opens Privacy & Security pane and tests whether remote input can interact with protected privacy switches + resulting SecurityAgent auth sheet.",
-    automated: false,
     requiresInteractiveMacSession: true,
   },
   {
@@ -117,3 +90,46 @@ export const VERIFICATION_SCENARIOS: VerificationScenario[] = [
     requiresInteractiveMacSession: false,
   },
 ];
+
+const IMPLEMENTED_SCENARIO_IDS = new Set(VERIFICATION_SCENARIOS.map((scenario) => scenario.id));
+
+export function resolveVerificationScenarioIds(requested?: string[]): string[] {
+  if (requested === undefined) {
+    const automatedIds = VERIFICATION_SCENARIOS.filter((scenario) => scenario.automated).map(
+      (scenario) => scenario.id,
+    );
+    if (automatedIds.length === 0) {
+      throw new Error("No automated verification scenarios are implemented.");
+    }
+    return automatedIds;
+  }
+
+  if (!Array.isArray(requested) || requested.length === 0) {
+    throw new Error("At least one verification scenario ID must be requested.");
+  }
+
+  const unknown = Array.from(
+    new Set(requested.filter((id) => !IMPLEMENTED_SCENARIO_IDS.has(id))),
+  );
+  if (unknown.length > 0) {
+    throw new Error(
+      `Unknown or unimplemented verification scenario ID(s): ${unknown.join(", ")}. ` +
+        `Implemented scenarios: ${VERIFICATION_SCENARIOS.map((scenario) => scenario.id).join(", ")}`,
+    );
+  }
+
+  const manualOnly = Array.from(
+    new Set(
+      requested.filter(
+        (id) => !VERIFICATION_SCENARIOS.find((scenario) => scenario.id === id)?.automated,
+      ),
+    ),
+  );
+  if (manualOnly.length > 0) {
+    throw new Error(
+      `Verification scenario ID(s) are manual-only and cannot run automatically: ${manualOnly.join(", ")}`,
+    );
+  }
+
+  return Array.from(new Set(requested));
+}

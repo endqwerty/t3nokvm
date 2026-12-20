@@ -47,6 +47,8 @@ export interface FocusInspectionResult {
   focusedRole: string;
   isSecureTextField: boolean;
   ownedByProtectedAuth: boolean;
+  verifiedCodeSignature?: boolean;
+  signingIdentifier?: string | null;
   error?: string;
 }
 
@@ -113,7 +115,7 @@ export async function inspectActivePrompts(
     "    sys.exit(2)",
   ].join("\n");
 
-  const res = await exec.execShell(`python3 -c ${shellQuote(py)}`, {
+  const res = await exec.execShell(`/usr/bin/python3 -c ${shellQuote(py)}`, {
     timeoutMs: 8000,
   });
 
@@ -280,13 +282,26 @@ export async function inspectFocus(exec: TargetExecutor): Promise<FocusInspectio
     }
 
     const parsed = JSON.parse(res.stdout.trim()) as Partial<FocusInspectionResult>;
+    const verifiedCodeSignature =
+      typeof parsed.verifiedCodeSignature === "boolean"
+        ? parsed.verifiedCodeSignature
+        : undefined;
+    const signingIdentifier =
+      typeof parsed.signingIdentifier === "string"
+        ? parsed.signingIdentifier
+        : parsed.signingIdentifier === null
+          ? null
+          : undefined;
     return {
       available: parsed.available === true,
       frontmostApp: typeof parsed.frontmostApp === "string" ? parsed.frontmostApp : "",
       frontmostPid: typeof parsed.frontmostPid === "number" ? parsed.frontmostPid : 0,
       focusedRole: typeof parsed.focusedRole === "string" ? parsed.focusedRole : "",
       isSecureTextField: parsed.isSecureTextField === true,
-      ownedByProtectedAuth: parsed.ownedByProtectedAuth === true,
+      ownedByProtectedAuth:
+        parsed.ownedByProtectedAuth === true && verifiedCodeSignature !== false,
+      verifiedCodeSignature,
+      signingIdentifier,
       error: typeof parsed.error === "string" ? parsed.error : undefined,
     };
   } catch (err) {
