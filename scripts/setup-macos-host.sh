@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+export PATH="/usr/bin:/bin:/usr/sbin:/sbin"
+unset BASH_ENV ENV CDPATH
+
 # One-time owner bootstrap script for a target macOS machine.
 # Run physically (or in an authorized local terminal) on the Mac you want to manage with t3nokvm.
 
@@ -37,7 +40,12 @@ HELPER_DIR="$REPO_ROOT/native/macos-helper"
 if command -v swift >/dev/null 2>&1 && [ -d "$HELPER_DIR" ]; then
   echo "==> Building t3nokvm-macos Swift helper..."
   (cd "$HELPER_DIR" && swift build -c release)
-  sudo install -m 0755 "$HELPER_DIR/.build/release/t3nokvm-macos" /usr/local/bin/t3nokvm-macos
+  HELPER_SRC="$HELPER_DIR/.build/release/t3nokvm-macos"
+  if [ -L "$HELPER_SRC" ] || [ ! -f "$HELPER_SRC" ]; then
+    echo "Error: built helper is missing or not a regular non-symlink file: $HELPER_SRC" >&2
+    exit 1
+  fi
+  sudo install -m 0755 -o root -g wheel "$HELPER_SRC" /usr/local/bin/t3nokvm-macos
   echo "    [OK] Installed /usr/local/bin/t3nokvm-macos"
 else
   echo "    [SKIP] Xcode Command Line Tools (swift) not installed; RFB & SSH features still work without t3nokvm-macos."

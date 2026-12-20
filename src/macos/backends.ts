@@ -69,6 +69,28 @@ export interface InputResult {
   details: string;
 }
 
+const MAX_TEXT_LENGTH = 4096;
+
+function assertFiniteCoordinate(value: number, name: string): void {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new Error(`Invalid ${name} coordinate: must be a finite number.`);
+  }
+}
+
+function validateClickCount(clickCount: number): number {
+  if (!Number.isInteger(clickCount) || clickCount < 1 || clickCount > 3) {
+    throw new Error(`Invalid clickCount: must be an integer between 1 and 3.`);
+  }
+  return clickCount;
+}
+
+function validateDeltaY(deltaY: number): number {
+  if (typeof deltaY !== "number" || !Number.isFinite(deltaY) || deltaY < -50 || deltaY > 50) {
+    throw new Error(`Invalid deltaY: must be a finite number between -50 and 50.`);
+  }
+  return deltaY;
+}
+
 export async function resolveEffectiveBackend(
   exec: TargetExecutor,
   requested: BackendType,
@@ -153,14 +175,16 @@ export async function performClick(
     coordinateSpace?: CoordinateSpace;
   },
 ): Promise<InputResult> {
+  assertFiniteCoordinate(opts.x, "x");
+  assertFiniteCoordinate(opts.y, "y");
+  const button = opts.button ?? "left";
+  const clickCount = validateClickCount(opts.clickCount ?? 1);
+  const coordSpace = opts.coordinateSpace ?? "logical";
   const backend = await resolveEffectiveBackend(
     exec,
     opts.backend ?? "auto",
     opts.isProtectedContext ?? false,
   );
-  const button = opts.button ?? "left";
-  const clickCount = opts.clickCount ?? 1;
-  const coordSpace = opts.coordinateSpace ?? "logical";
 
   if (backend === "rfb") {
     let targetX = opts.x;
@@ -219,6 +243,8 @@ export async function performMove(
     isProtectedContext?: boolean;
   },
 ): Promise<InputResult> {
+  assertFiniteCoordinate(opts.x, "x");
+  assertFiniteCoordinate(opts.y, "y");
   const backend = await resolveEffectiveBackend(
     exec,
     opts.backend ?? "auto",
@@ -281,6 +307,9 @@ export async function performScroll(
     isProtectedContext?: boolean;
   },
 ): Promise<InputResult> {
+  assertFiniteCoordinate(opts.x, "x");
+  assertFiniteCoordinate(opts.y, "y");
+  const deltaY = validateDeltaY(opts.deltaY);
   const backend = await resolveEffectiveBackend(
     exec,
     opts.backend ?? "auto",
@@ -290,17 +319,22 @@ export async function performScroll(
   if (backend === "rfb") {
     await exec.withRfb(async (client) => {
       const mapped = await resolveRfbCoords(exec, client.width, client.height, opts.x, opts.y, coordSpace);
-      await client.scroll(mapped.x, mapped.y, opts.deltaY);
+      await client.scroll(mapped.x, mapped.y, deltaY);
     });
     return {
       backendUsed: "rfb",
       action: "scroll",
-      details: `RFB scroll deltaY=${opts.deltaY} at (${opts.x}, ${opts.y})`,
+      details: `RFB scroll deltaY=${deltaY} at (${opts.x}, ${opts.y})`,
     };
+  }
+  if (backend === "driverkit") {
+    throw new Error(
+      "Scroll is not supported by the DriverKit VirtualHID backend. Use the RFB or CGEvent backend for scroll.",
+    );
   }
   const helperPath = exec.target.macosHelperPath ?? "/usr/local/bin/t3nokvm-macos";
   const res = await exec.execShell(
-    `${shellQuote(helperPath)} scroll --x ${Math.round(opts.x)} --y ${Math.round(opts.y)} --dy ${Math.round(opts.deltaY)}`,
+    `${shellQuote(helperPath)} scroll --x ${Math.round(opts.x)} --y ${Math.round(opts.y)} --dy ${Math.round(deltaY)}`,
     { timeoutMs: 10000 },
   );
   if (res.exitCode !== 0) {
@@ -309,7 +343,7 @@ export async function performScroll(
   return {
     backendUsed: "cgevent",
     action: "scroll",
-    details: `CGEvent scroll deltaY=${opts.deltaY} at (${opts.x}, ${opts.y})`,
+    details: `CGEvent scroll deltaY=${deltaY} at (${opts.x}, ${opts.y})`,
   };
 }
 
@@ -322,6 +356,9 @@ export async function performTypeText(
     isProtectedContext?: boolean;
   },
 ): Promise<InputResult> {
+  if (typeof opts.text !== "string" || opts.text.length > MAX_TEXT_LENGTH) {
+    throw new Error(`Invalid text: must be at most ${MAX_TEXT_LENGTH} characters.`);
+  }
   const backend = await resolveEffectiveBackend(
     exec,
     opts.backend ?? "auto",
@@ -447,17 +484,29 @@ export async function performBrokeredUnlock(
     inspectFocusFn?: (exec: TargetExecutor) => Promise<FocusInspectionResult>;
   } = {},
 ): Promise<InputResult> {
-  const health = await (opts.inspectHealthFn ?? inspectMacHealth)(exec);
-  if (health.screenLocked !== true) {
-    const focus = await (opts.inspectFocusFn ?? inspectFocus)(exec);
-    if (!focus.available || !focus.ownedByProtectedAuth || !focus.isSecureTextField) {
+  const inspectFocusFn = opts.inspectFocusFn ?? inspectFocus;
+  const verifyFocus = async (phase: string): Promise<void> => {
+    const focus = await inspectFocusFn(exec);
+    if (
+      !focus.available ||
+      !focus.ownedByProtectedAuth ||
+      !focus.isSecureTextField ||
+      focus.verifiedCodeSignature === false
+    ) {
       throw new Error(
-        `Safety guard blocked mac_unlock_session: screen is not locked and AX focus verification did not confirm a focused secure text field owned by a protected macOS auth process ` +
+        `Safety guard blocked mac_unlock_session (${phase}): screen is not locked and AX focus verification did not confirm a focused secure text field owned by a code-verified protected macOS auth process ` +
           `(available=${focus.available}, frontmostApp=${focus.frontmostApp || "unknown"}, focusedRole=${focus.focusedRole || "unknown"}, ` +
-          `isSecureTextField=${focus.isSecureTextField}, ownedByProtectedAuth=${focus.ownedByProtectedAuth}` +
+          `isSecureTextField=${focus.isSecureTextField}, ownedByProtectedAuth=${focus.ownedByProtectedAuth}, ` +
+          `verifiedCodeSignature=${String(focus.verifiedCodeSignature ?? "unknown")}` +
           `${focus.error ? `, error=${focus.error}` : ""}). Refusing to type brokered password into an unverified window.`,
       );
     }
+  };
+
+  const health = await (opts.inspectHealthFn ?? inspectMacHealth)(exec);
+  const screenLocked = health.screenLocked === true;
+  if (!screenLocked) {
+    await verifyFocus("initial focus check");
   }
 
   const password = resolveSecret(
@@ -473,6 +522,9 @@ export async function performBrokeredUnlock(
   }
 
   if (backend === "driverkit") {
+    if (!screenLocked) {
+      await verifyFocus("pre-injection focus re-check");
+    }
     const vhidPath = exec.target.vhidHelperPath ?? "/usr/local/bin/t3nokvm-vhid";
     const res = await exec.execShell(
       `sudo -n ${shellQuote(vhidPath)} type --enter`,
@@ -490,9 +542,12 @@ export async function performBrokeredUnlock(
 
   // Default: inject directly over native RFB (`screensharingd`) which attaches to LoginWindow & Lock Screen
   await exec.withRfb(async (client) => {
-    if (opts.wakeDisplay ?? true) {
+    if ((opts.wakeDisplay ?? true) && screenLocked) {
       await client.pressShortcut("shift");
       await new Promise((r) => setTimeout(r, 350));
+    }
+    if (!screenLocked) {
+      await verifyFocus("pre-injection focus re-check");
     }
     await client.typeText(password, 25);
     await new Promise((r) => setTimeout(r, 120));

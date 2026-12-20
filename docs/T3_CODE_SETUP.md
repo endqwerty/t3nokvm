@@ -42,7 +42,7 @@ node dist/cli.js init \
   --policy owner-approved
 ```
 
-By default, `init` enables strict SSH host key verification (`sshHostKeyStrict: true`), refuses legacy RFB auth downgrades (`rfbAllowInsecureAuth: false`), and configures a macOS Keychain secret ref on macOS or a `0600` secret file ref (`~/.config/t3nokvm/macbook.secret`) on Linux/Windows instead of an environment variable.
+By default, `init` enables strict SSH host key verification (`sshHostKeyStrict: true`), refuses legacy RFB auth downgrades (`rfbAllowInsecureAuth: false`), and stores a macOS Keychain secret ref on macOS or a `0600` secret file ref (`~/.config/t3nokvm/macbook.secret`) on Linux/Windows instead of an environment variable. `init` stores the path reference only; it does not create or chmod the secret file, and POSIX file modes are advisory on Windows (restrict with Windows ACLs).
 
 Store your login password in macOS Keychain (recommended on macOS):
 
@@ -50,11 +50,15 @@ Store your login password in macOS Keychain (recommended on macOS):
 security add-generic-password -s t3nokvm -a yourmacuser -w
 ```
 
-Or on Linux/Windows, store it in a `0600` file (readable only by your user account):
+Or on Linux/Windows, create the secret file with hidden stdin input so the password never appears in shell history or process arguments (run this in an interactive terminal, and restrict the file with ACLs on Windows):
 
 ```bash
-install -m 0600 /dev/null ~/.config/t3nokvm/macbook.secret
-printf '%s\n' '<your-mac-password>' > ~/.config/t3nokvm/macbook.secret
+umask 077
+mkdir -p ~/.config/t3nokvm
+read -r -s -p "macOS login password for yourmacuser: " T3_SECRET
+printf '%s\n' "$T3_SECRET" > ~/.config/t3nokvm/macbook.secret
+unset T3_SECRET
+chmod 0600 ~/.config/t3nokvm/macbook.secret
 ```
 
 Verify connectivity, host health, and secret safety:
@@ -106,7 +110,7 @@ ssh -L 4777:127.0.0.1:4777 youruser@workstation
 tailscale serve --https=443 http://127.0.0.1:4777
 ```
 
-When launching `t3nokvm ui` from a non-interactive script/service, stdout token printing is blocked to prevent local agents from scraping the owner token; pass `--token-file /path/to/ui.token` (written with mode `0600`) instead.
+When launching `t3nokvm ui` from a non-interactive script/service, stdout token printing is blocked to avoid casual token scraping; pass `--token-file /path/to/ui.token` (written with mode `0600` on POSIX; Windows relies on user ACLs) instead. Honest limit: TTY detection is not a security boundary against a local process that can allocate a PTY; use separate OS user accounts for untrusted agents. The owner cookie is `HttpOnly; SameSite=Strict` and only gets `Secure` when HTTPS cookie mode is explicitly configured, so only publish the console over Tailscale Serve HTTPS (not plain HTTP).
 
 You can also install the bundled T3 Code agent skill from `skills/t3nokvm/SKILL.md` so agents automatically follow the verified unblock loop.
 
@@ -116,16 +120,17 @@ You can also install the bundled T3 Code agent skill from `skills/t3nokvm/SKILL.
 
 In the default `owner-approved` policy mode:
 - Agents can always call read-only tools (`mac_status`, `mac_screenshot`, `mac_inspect_prompts`).
-- Any mutating or protected action (`mac_click`, `mac_move`, `mac_scroll`, `mac_type`, `mac_key`, `mac_unlock_session`, `mac_keychain_unlock`, `mac_filevault_unlock`) is **denied** until you grant a scoped, time-boxed lease locally from an interactive terminal (with Touch ID / macOS owner auth when `t3nokvm-macos` is installed):
+- Any mutating or protected action (`mac_click`, `mac_move`, `mac_scroll`, `mac_type`, `mac_key`, `mac_unlock_session`, `mac_keychain_unlock`, `mac_filevault_unlock`) is **denied** until you grant a scoped, time-boxed lease locally from an interactive terminal (with Touch ID / macOS owner auth when `t3nokvm-macos` is installed; non-interactive owner automation uses a separate root-owned owner auth token file, never the signing key). Web UI `/api/grant` and `/api/unkill` require the owner session token/cookie and do not prompt for Touch ID.
+- Honest warning: `standard` policy mode allows raw `input` (keyboard/mouse) without a lease, which can drive Spotlight or Terminal; use `owner-approved` for autonomous agents.
 
 ```bash
-# Allow scoped protected-prompt & unlock actions on "macbook" for 15 minutes (max TTL: 60m; --cap all is rejected)
+# Allow scoped protected-prompt & unlock actions on "macbook" for 15 minutes (max TTL: 60m; wildcard capabilities and target "*" are rejected)
 node dist/cli.js grant --target macbook --cap protected-prompt,unlock-session --minutes 15 --reason "Xcode build session"
 
 # Revoke all active leases immediately
 node dist/cli.js revoke
 
-# Emergency kill switch (blocks ALL tools immediately, including observe)
+# Emergency kill switch (blocks ALL MCP/CLI/UI actions, including observe, and writes the root-owned system KILL when permitted)
 node dist/cli.js kill --reason "Manual takeover"
 node dist/cli.js unkill
 ```
@@ -151,13 +156,13 @@ Add `--include-destructive` to also run the live Lock Screen suspend + brokered 
 | `mac_inspect_prompts` | Detect open `SecurityAgent`, TCC, Keychain, and System Settings prompts + AX button coords |
 | `mac_click` / `mac_move` / `mac_scroll` | Pointer actions routed via `rfb`, `driverkit`, or `cgevent` (auto-scales Retina coords) |
 | `mac_type` / `mac_key` | Keyboard text & macOS shortcuts (`cmd+space`, `escape`, `return`) |
-| `mac_unlock_session` | Zero-exposure brokered unlock for Lock Screen, LoginWindow, or `SecurityAgent` (with safety guard) |
-| `mac_keychain_unlock` | Brokered `login.keychain-db` unlock (zero-argv Swift stdin) + auto-lock & partition-list hardening |
+| `mac_unlock_session` | Zero-exposure brokered unlock for Lock Screen, LoginWindow, or `SecurityAgent` (safety guard requires Lock Screen or `SecCode`-verified Apple-signed secure text field focus) |
+| `mac_keychain_unlock` | Brokered `login.keychain-db` unlock via zero-argv Swift `SecKeychainUnlock` over stdin + auto-lock settings (`security set-key-partition-list` remains a manual interactive step) |
 | `mac_filevault_unlock` | Status, macOS 26+ Apple Silicon pre-boot SSH unlock, or `fdesetup authrestart` |
 | `mac_recover_services` | Restart hung `pboard` / `screensharingd`, set `RestoreMachineState=NO`, start `caffeinate` |
 | `mac_virtual_display` | Manage persistent headless `CGVirtualDisplay` (replaces HDMI dummy plugs) |
 | `mac_clipboard` | Explicit, 2-second timeout-isolated clipboard push/pull (never stalls RFB) |
 | `mac_wake_on_lan` | Send UDP Wake-on-LAN magic packets to wake a sleeping Mac |
 | `mac_power_status` | Inspect/configure `pmset autorestart`, `womp`, `restartfreeze`, and Apple LOM eligibility |
-| `mac_power_cycle` | Optional smart-plug hard power cycle (Shelly Gen2, Tasmota, Home Assistant) with 120s cooldown |
+| `mac_power_cycle` | Optional smart-plug hard power cycle (Shelly Gen2, Tasmota, Home Assistant, `generic-http` webhook with receiver-managed restore) with 120s cooldown |
 | `mac_verify_prompts` | Run the empirical verification harness and write Markdown + JSON evidence reports |

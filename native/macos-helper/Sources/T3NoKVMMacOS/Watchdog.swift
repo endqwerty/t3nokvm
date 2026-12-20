@@ -1,4 +1,5 @@
 import CoreGraphics
+import Darwin
 import Foundation
 
 /// Persistent per-user Aqua LaunchAgent watchdog (`com.t3nokvm.watchdog`).
@@ -9,6 +10,12 @@ import Foundation
 ///    gateway and bounces the Wi-Fi interface after sustained loss (with 120s cooldown)
 ///    to rescue wedged macOS Wi-Fi stacks without hardware intervention.
 enum AquaWatchdog {
+    private struct LogEntry: Codable {
+        let timestamp: String
+        let event: String
+        let detail: String
+    }
+
     static func run(
         intervalSeconds: Double,
         enableVirtualDisplay: Bool,
@@ -28,7 +35,8 @@ enum AquaWatchdog {
             )
         }
 
-        let wifiDevice = wifiDeviceOverride ?? detectWifiDevice() ?? "en0"
+        let detectedWifi = detectWifiDevice()
+        let wifiDevice = resolveWifiDevice(override: wifiDeviceOverride, detected: detectedWifi)
         let threshold = max(3, wifiFailThreshold)
 
         var pboardFailures = 0
@@ -112,11 +120,35 @@ enum AquaWatchdog {
         exit(0)
     }
 
+    private static func isValidWifiDevice(_ value: String) -> Bool {
+        return value.range(of: "^en[0-9]+$", options: .regularExpression) != nil
+    }
+
+    private static func resolveWifiDevice(override: String?, detected: String?) -> String {
+        if let override = override, isValidWifiDevice(override) {
+            return override
+        }
+        if let detected = detected, isValidWifiDevice(detected) {
+            return detected
+        }
+        return "en0"
+    }
+
+    private static func isValidIPAddress(_ value: String) -> Bool {
+        guard !value.isEmpty, !value.hasPrefix("-") else { return false }
+        var v4 = in_addr()
+        if inet_pton(AF_INET, value, &v4) == 1 { return true }
+        var v6 = in6_addr()
+        if inet_pton(AF_INET6, value, &v6) == 1 { return true }
+        return false
+    }
+
     private static func probePasteboard(timeoutSeconds: Double) -> Bool {
         return runQuickProcess("/usr/bin/pbpaste", [], timeoutSeconds: timeoutSeconds) == 0
     }
 
     private static func probeNetwork(host: String, timeoutSeconds: Double) -> Bool {
+        guard isValidIPAddress(host) else { return false }
         return runQuickProcess("/sbin/ping", ["-c", "1", "-W", "500", host], timeoutSeconds: timeoutSeconds) == 0
     }
 
@@ -128,7 +160,7 @@ enum AquaWatchdog {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed.hasPrefix("gateway:") {
                 let gw = trimmed.replacingOccurrences(of: "gateway:", with: "").trimmingCharacters(in: .whitespaces)
-                if !gw.isEmpty { return gw }
+                if isValidIPAddress(gw) { return gw }
             }
         }
         return nil
@@ -142,7 +174,8 @@ enum AquaWatchdog {
         for idx in 0..<lines.count {
             if lines[idx] == "Hardware Port: Wi-Fi" || lines[idx] == "Hardware Port: AirPort" {
                 if idx + 1 < lines.count && lines[idx + 1].hasPrefix("Device: ") {
-                    return lines[idx + 1].replacingOccurrences(of: "Device: ", with: "").trimmingCharacters(in: .whitespaces)
+                    let device = lines[idx + 1].replacingOccurrences(of: "Device: ", with: "").trimmingCharacters(in: .whitespaces)
+                    if isValidWifiDevice(device) { return device }
                 }
             }
         }
@@ -157,8 +190,12 @@ enum AquaWatchdog {
         proc.standardOutput = pipe
         proc.standardError = FileHandle.nullDevice
 
-        let sema = DispatchSemaphore(value: 0)
-        proc.terminationHandler = { _ in sema.signal() }
+        let exitSema = DispatchSemaphore(value: 0)
+        var terminationStatus: Int32 = -1
+        proc.terminationHandler = { finished in
+            terminationStatus = finished.terminationStatus
+            exitSema.signal()
+        }
 
         do {
             try proc.run()
@@ -166,12 +203,29 @@ enum AquaWatchdog {
             return nil
         }
 
-        if sema.wait(timeout: .now() + timeoutSeconds) == .timedOut {
-            proc.terminate()
+        let outputLock = NSLock()
+        var outputData = Data()
+        let readSema = DispatchSemaphore(value: 0)
+        let readQueue = DispatchQueue(label: "com.t3nokvm.watchdog.stdout")
+        readQueue.async {
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            outputLock.lock()
+            outputData = data
+            outputLock.unlock()
+            readSema.signal()
+        }
+
+        if exitSema.wait(timeout: .now() + timeoutSeconds) == .timedOut {
+            terminateWithKillFallback(proc: proc, exitSema: exitSema)
+            _ = readSema.wait(timeout: .now() + 0.5)
             return nil
         }
-        guard proc.terminationStatus == 0 else { return nil }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+
+        guard readSema.wait(timeout: .now() + 0.5) == .success else { return nil }
+        guard terminationStatus == 0 else { return nil }
+        outputLock.lock()
+        let data = outputData
+        outputLock.unlock()
         return String(data: data, encoding: .utf8)
     }
 
@@ -182,8 +236,12 @@ enum AquaWatchdog {
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
 
-        let sema = DispatchSemaphore(value: 0)
-        proc.terminationHandler = { _ in sema.signal() }
+        let exitSema = DispatchSemaphore(value: 0)
+        var terminationStatus: Int32 = -1
+        proc.terminationHandler = { finished in
+            terminationStatus = finished.terminationStatus
+            exitSema.signal()
+        }
 
         do {
             try proc.run()
@@ -191,21 +249,37 @@ enum AquaWatchdog {
             return -1
         }
 
-        let waitResult = sema.wait(timeout: .now() + timeoutSeconds)
-        if waitResult == .timedOut {
-            proc.terminate()
-            usleep(50_000)
+        if exitSema.wait(timeout: .now() + timeoutSeconds) == .timedOut {
+            terminateWithKillFallback(proc: proc, exitSema: exitSema)
+            return 124
+        }
+        return terminationStatus
+    }
+
+    private static func terminateWithKillFallback(proc: Process, exitSema: DispatchSemaphore) {
+        guard proc.isRunning else { return }
+        proc.terminate()
+        if exitSema.wait(timeout: .now() + 0.2) == .timedOut {
             if proc.isRunning {
                 kill(proc.processIdentifier, SIGKILL)
             }
-            return 124
+            _ = exitSema.wait(timeout: .now() + 1.0)
         }
-        return proc.terminationStatus
     }
 
     private static func logEvent(_ event: String, detail: String) {
-        let ts = ISO8601DateFormatter().string(from: Date())
-        print("{\"timestamp\":\"\(ts)\",\"event\":\"\(event)\",\"detail\":\"\(detail)\"}")
+        let entry = LogEntry(
+            timestamp: ISO8601DateFormatter().string(from: Date()),
+            event: event,
+            detail: detail
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        if let data = try? encoder.encode(entry), let line = String(data: data, encoding: .utf8) {
+            print(line)
+        } else {
+            print("{\"event\":\"log_encoding_failed\"}")
+        }
         fflush(stdout)
     }
 }

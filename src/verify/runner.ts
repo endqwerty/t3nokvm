@@ -11,8 +11,8 @@ import {
   performClick,
   performKeyShortcut,
 } from "../macos/backends.js";
-import type { TargetExecutor } from "../transport/target.js";
-import type { VerificationStatus } from "./scenarios.js";
+import { shellQuote, type TargetExecutor } from "../transport/target.js";
+import { resolveVerificationScenarioIds, type VerificationStatus } from "./scenarios.js";
 
 export interface BackendTrialResult {
   backend: "cgevent" | "rfb" | "driverkit";
@@ -45,7 +45,7 @@ export interface RunVerifyOptions {
   scenarioIds?: string[];
 }
 
-function pngDiffRatio(a: Buffer, b: Buffer): number {
+function pngByteDiffRatio(a: Buffer, b: Buffer): number {
   if (a.length === 0 || b.length === 0) return 1;
   if (a.equals(b)) return 0;
   const minLen = Math.min(a.length, b.length);
@@ -60,12 +60,13 @@ export async function runMacVerificationSuite(
   exec: TargetExecutor,
   options: RunVerifyOptions,
 ): Promise<{ report: VerificationReport; jsonPath: string; markdownPath: string }> {
+  const selectedIds = resolveVerificationScenarioIds(options.scenarioIds);
   mkdirSync(options.outputDir, { recursive: true });
   const health = await inspectMacHealth(exec);
-  const filter = options.scenarioIds ? new Set(options.scenarioIds) : null;
+  const filter = new Set(selectedIds);
   const results: ScenarioResult[] = [];
 
-  const shouldRun = (id: string) => !filter || filter.has(id);
+  const shouldRun = (id: string) => filter.has(id);
 
   // 1. Baseline RFB capture
   if (shouldRun("rfb-capture-and-baseline-ui")) {
@@ -147,10 +148,13 @@ export async function runMacVerificationSuite(
       const before = await getKeychainStatus(exec);
       let evidence = `Initial keychain unlocked=${before.unlocked}, settings="${before.rawSettings}". `;
       if (options.includeDestructive && exec.target.loginPasswordRef) {
-        await exec.execShell(
-          `KC=${exec.target.keychainPath.startsWith("~/") ? `"$HOME/${exec.target.keychainPath.slice(2)}"` : exec.target.keychainPath}; security lock-keychain "$KC"`,
-          { timeoutMs: 6000 },
-        );
+        const kc = exec.target.keychainPath;
+        const kcExpr = kc.startsWith("~/")
+          ? `"$HOME/"${shellQuote(kc.slice(2))}`
+          : shellQuote(kc);
+        await exec.execShell(`KC=${kcExpr}; security lock-keychain "$KC"`, {
+          timeoutMs: 6000,
+        });
         const locked = await getKeychainStatus(exec);
         const unlockRes = await unlockKeychain(exec);
         const after = await getKeychainStatus(exec);
@@ -247,7 +251,7 @@ export async function runMacVerificationSuite(
         const afterInspected = await inspectActivePrompts(exec);
         const stillOpen = afterInspected.prompts.some((p) => p.kind === "security-agent");
         const afterCap = await captureScreenshot(exec, false);
-        const diff = pngDiffRatio(beforePng, Buffer.from(afterCap.pngBase64, "base64"));
+        const diff = pngByteDiffRatio(beforePng, Buffer.from(afterCap.pngBase64, "base64"));
 
         // Clean up any leftover probe process
         await exec.execShell("pkill -f 't3nokvm-probe' 2>/dev/null || true", { timeoutMs: 4000 });
@@ -255,7 +259,7 @@ export async function runMacVerificationSuite(
         trials.push({
           backend,
           status: !stillOpen ? "pass" : "fail",
-          evidence: `SecurityAgent visible in RFB (${beforeCap.width}x${beforeCap.height}); method=${cancelBtn ? "click-cancel" : "escape"}; dismissed=${!stillOpen}; pixelDiff=${diff.toFixed(4)}`,
+          evidence: `SecurityAgent visible in RFB (${beforeCap.width}x${beforeCap.height}); method=${cancelBtn ? "click-cancel" : "escape"}; dismissed=${!stillOpen}; pngByteDiffRatio=${diff.toFixed(4)}`,
         });
       } catch (err) {
         await exec.execShell("pkill -f 't3nokvm-probe' 2>/dev/null || true", { timeoutMs: 4000 });
@@ -373,15 +377,21 @@ export async function runMacVerificationSuite(
           hiDpi: true,
         });
         const status = await manageVirtualDisplay(exec, "status");
-        await manageVirtualDisplay(exec, "stop");
+        const stopped = await manageVirtualDisplay(exec, "stop");
+        const passed = started.ok && status.ok && stopped.ok;
         results.push({
           id: "virtual-display-headless",
           title: "Persistent CGVirtualDisplay headless monitor",
-          status: started.ok ? "pass" : "fail",
+          status: passed ? "pass" : "fail",
           durationMs: Date.now() - t0,
-          evidence: `Start ok=${started.ok}. Displays: ${status.output.slice(0, 300)}`,
+          evidence: `Start ok=${started.ok}, status ok=${status.ok} (${status.output.slice(0, 300)}), stop ok=${stopped.ok}.`,
         });
       } catch (err) {
+        try {
+          await manageVirtualDisplay(exec, "stop");
+        } catch {
+          // Ignore cleanup failures so the original scenario error is preserved.
+        }
         results.push({
           id: "virtual-display-headless",
           title: "Persistent CGVirtualDisplay headless monitor",
@@ -414,6 +424,10 @@ export async function runMacVerificationSuite(
         evidence: String(err),
       });
     }
+  }
+
+  if (results.length === 0) {
+    throw new Error("No verification scenarios were executed for the requested scenario IDs.");
   }
 
   const report: VerificationReport = {

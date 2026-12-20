@@ -3,6 +3,7 @@ import ApplicationServices
 import CoreGraphics
 import Darwin
 import Foundation
+import Security
 
 struct PromptButtonInfo: Codable {
     let title: String
@@ -44,51 +45,82 @@ struct FocusInspectionPayload: Codable {
     let focusedRole: String
     let isSecureTextField: Bool
     let ownedByProtectedAuth: Bool
+    let verifiedCodeSignature: Bool
+    let signingIdentifier: String?
     let error: String?
 }
 
 enum AccessibilityInspector {
-    private static let protectedOwners: [String: String] = [
-        "SecurityAgent": "security-agent",
-        "CoreServicesUIAgent": "tcc-consent",
-        "UserNotificationCenter": "tcc-consent",
-        "universalAccessAuthWarn": "tcc-consent",
-        "CoreAuthUI": "security-agent",
-        "LocalAuthenticationUIAgent": "security-agent",
-        "AuthenticationServicesAgent": "security-agent",
-        "loginwindow": "loginwindow",
-        "Keychain Circle Notification": "keychain",
+    private static let protectedAuthIdentifiers: Set<String> = [
+        "com.apple.SecurityAgent",
+        "com.apple.loginwindow",
+        "com.apple.CoreServicesUIAgent",
+        "com.apple.UserNotificationCenter",
+        "com.apple.LocalAuthenticationUIAgent",
+        "com.apple.CoreAuthUI",
+        "com.apple.AuthenticationServicesAgent",
     ]
 
-    private static let protectedAuthOwners: Set<String> = [
-        "SecurityAgent",
-        "loginwindow",
-        "CoreServicesUIAgent",
-        "UserNotificationCenter",
-        "LocalAuthenticationUIAgent",
-        "CoreAuthUI",
-        "AuthenticationServicesAgent",
+    private static let promptKindsByIdentifier: [String: String] = [
+        "com.apple.SecurityAgent": "security-agent",
+        "com.apple.CoreServicesUIAgent": "tcc-consent",
+        "com.apple.UserNotificationCenter": "tcc-consent",
+        "com.apple.universalAccessAuthWarn": "tcc-consent",
+        "com.apple.CoreAuthUI": "security-agent",
+        "com.apple.LocalAuthenticationUIAgent": "security-agent",
+        "com.apple.AuthenticationServicesAgent": "security-agent",
+        "com.apple.loginwindow": "loginwindow",
+        "com.apple.systempreferences": "system-settings-privacy",
     ]
 
-    private static func processNames(for pid: pid_t) -> [String] {
-        var names: [String] = []
-        if let running = NSRunningApplication(processIdentifier: pid) {
-            if let localized = running.localizedName, !localized.isEmpty {
-                names.append(localized)
-            }
-            if let execName = running.executableURL?.lastPathComponent, !execName.isEmpty {
-                names.append(execName)
-            }
+    /// Resolves a PID to a Security.framework `SecCode` and validates it against the
+    /// Apple platform anchor plus a verified signing identifier and system path.
+    /// Returns `(false, nil)` on any error (fail closed).
+    private static func verifyAppleSignedProcess(pid: pid_t) -> (verified: Bool, identifier: String?) {
+        guard pid > 0 else { return (false, nil) }
+
+        var pathBuffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        let pathLen = proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count))
+        guard pathLen > 0 else { return (false, nil) }
+        let executablePath = String(cString: pathBuffer)
+        guard executablePath.hasPrefix("/System/Library/") else { return (false, nil) }
+
+        var secCode: SecCode?
+        let attributes = [kSecGuestAttributePid as String: NSNumber(value: pid)] as CFDictionary
+        guard SecCodeCopyGuestWithAttributes(nil, attributes, [], &secCode) == errSecSuccess,
+              let code = secCode
+        else {
+            return (false, nil)
         }
-        var buf = [CChar](repeating: 0, count: Int(MAXPATHLEN))
-        let len = proc_name(pid, &buf, UInt32(buf.count))
-        if len > 0 {
-            let procName = String(cString: buf)
-            if !procName.isEmpty {
-                names.append(procName)
-            }
+
+        var requirement: SecRequirement?
+        guard SecRequirementCreateWithString("anchor apple" as CFString, [], &requirement) == errSecSuccess,
+              let req = requirement
+        else {
+            return (false, nil)
         }
-        return names
+
+        guard SecCodeCheckValidity(code, SecCSFlags(rawValue: UInt32(kSecCSStrictValidate)), req) == errSecSuccess else {
+            return (false, nil)
+        }
+
+        var staticCode: SecStaticCode?
+        guard SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess,
+              let sCode = staticCode
+        else {
+            return (false, nil)
+        }
+
+        var info: CFDictionary?
+        guard SecCodeCopySigningInformation(sCode, SecCSFlags(rawValue: UInt32(kSecCSSigningInformation)), &info) == errSecSuccess,
+              let infoDict = info as? [String: Any],
+              let identifier = infoDict[kSecCodeInfoIdentifier as String] as? String,
+              !identifier.isEmpty
+        else {
+            return (false, nil)
+        }
+
+        return (true, identifier)
     }
 
     static func inspect() -> PromptInspectionPayload {
@@ -105,12 +137,14 @@ enum AccessibilityInspector {
 
         var prompts: [DetectedPromptInfo] = []
         var buttonCache: [pid_t: [PromptButtonInfo]] = [:]
+        var verificationCache: [pid_t: (verified: Bool, identifier: String?)] = [:]
 
         for win in windowList {
             let owner = win[kCGWindowOwnerName as String] as? String ?? ""
             let title = win[kCGWindowName as String] as? String ?? ""
             let layer = win[kCGWindowLayer as String] as? Int ?? 0
             let pid = pid_t(win[kCGWindowOwnerPID as String] as? Int32 ?? 0)
+            guard pid > 0 else { continue }
 
             guard let boundsDict = win[kCGWindowBounds as String] as? [String: Any],
                   let x = boundsDict["X"] as? Double,
@@ -122,20 +156,23 @@ enum AccessibilityInspector {
                 continue
             }
 
-            var kind = protectedOwners[owner]
-            if kind == nil && (owner == "System Settings" || owner == "System Preferences") {
-                let lower = title.lowercased()
-                if lower.contains("privacy") || lower.contains("security") || lower.contains("accessibility")
-                    || lower.contains("screen") || lower.contains("disk") || lower.contains("extensions")
-                {
-                    kind = "system-settings-privacy"
-                }
+            let identity: (verified: Bool, identifier: String?)
+            if let cached = verificationCache[pid] {
+                identity = cached
+            } else {
+                identity = verifyAppleSignedProcess(pid: pid)
+                verificationCache[pid] = identity
+            }
+            guard identity.verified, let identifier = identity.identifier,
+                  let kindByIdentity = promptKindsByIdentifier[identifier]
+            else {
+                continue
             }
 
+            var kind: String? = kindByIdentity
             if kind == "security-agent" && title.lowercased().contains("keychain") {
                 kind = "keychain"
             }
-
             if kind == "loginwindow" && layer < 0 {
                 continue
             }
@@ -181,13 +218,6 @@ enum AccessibilityInspector {
         let frontmost = NSWorkspace.shared.frontmostApplication
         var appName = frontmost?.localizedName ?? frontmost?.executableURL?.lastPathComponent ?? ""
         var appPid: Int32 = frontmost?.processIdentifier ?? 0
-        var candidateNames: Set<String> = []
-        if let localized = frontmost?.localizedName, !localized.isEmpty {
-            candidateNames.insert(localized)
-        }
-        if let execName = frontmost?.executableURL?.lastPathComponent, !execName.isEmpty {
-            candidateNames.insert(execName)
-        }
 
         guard AXIsProcessTrusted() else {
             return FocusInspectionPayload(
@@ -197,6 +227,8 @@ enum AccessibilityInspector {
                 focusedRole: "",
                 isSecureTextField: false,
                 ownedByProtectedAuth: false,
+                verifiedCodeSignature: false,
+                signingIdentifier: nil,
                 error: "Accessibility permission (AXIsProcessTrusted) is not granted"
             )
         }
@@ -213,20 +245,10 @@ enum AccessibilityInspector {
             var axPid: pid_t = 0
             if AXUIElementGetPid(axApp, &axPid) == .success, axPid > 0 {
                 appPid = axPid
-                candidateNames.removeAll()
-                let resolved = processNames(for: axPid)
-                for n in resolved {
-                    candidateNames.insert(n)
-                }
-                if let first = resolved.first {
-                    appName = first
-                }
-                var titleRef: CFTypeRef?
-                if AXUIElementCopyAttributeValue(axApp, kAXTitleAttribute as CFString, &titleRef) == .success,
-                   let axTitle = titleRef as? String, !axTitle.isEmpty
+                if let running = NSRunningApplication(processIdentifier: axPid),
+                   let localized = running.localizedName, !localized.isEmpty
                 {
-                    candidateNames.insert(axTitle)
-                    if appName.isEmpty { appName = axTitle }
+                    appName = localized
                 }
             }
         }
@@ -248,6 +270,8 @@ enum AccessibilityInspector {
                 focusedRole: "",
                 isSecureTextField: false,
                 ownedByProtectedAuth: false,
+                verifiedCodeSignature: false,
+                signingIdentifier: nil,
                 error: "Unable to query kAXFocusedUIElementAttribute (AXError \(elErr.rawValue))"
             )
         }
@@ -256,13 +280,10 @@ enum AccessibilityInspector {
         var elPid: pid_t = 0
         if AXUIElementGetPid(focusedElement, &elPid) == .success, elPid > 0 {
             appPid = elPid
-            candidateNames.removeAll()
-            let resolved = processNames(for: elPid)
-            for n in resolved {
-                candidateNames.insert(n)
-            }
-            if let first = resolved.first {
-                appName = first
+            if let running = NSRunningApplication(processIdentifier: elPid),
+               let localized = running.localizedName, !localized.isEmpty
+            {
+                appName = localized
             }
         }
 
@@ -280,7 +301,8 @@ enum AccessibilityInspector {
             (role == "AXSecureTextField") ||
             (subrole == (kAXSecureTextFieldSubrole as String))
 
-        let ownedByProtectedAuth = !candidateNames.isDisjoint(with: protectedAuthOwners)
+        let identity = verifyAppleSignedProcess(pid: appPid)
+        let isAllowlisted = identity.verified && identity.identifier.map { protectedAuthIdentifiers.contains($0) } == true
 
         return FocusInspectionPayload(
             available: true,
@@ -288,7 +310,9 @@ enum AccessibilityInspector {
             frontmostPid: appPid,
             focusedRole: subrole.isEmpty ? role : "\(role):\(subrole)",
             isSecureTextField: isSecureTextField,
-            ownedByProtectedAuth: ownedByProtectedAuth,
+            ownedByProtectedAuth: isAllowlisted,
+            verifiedCodeSignature: identity.verified,
+            signingIdentifier: identity.identifier,
             error: nil
         )
     }
@@ -297,12 +321,20 @@ enum AccessibilityInspector {
         guard AXIsProcessTrusted() else { return [] }
         let app = AXUIElementCreateApplication(pid)
         var result: [PromptButtonInfo] = []
-        walkAX(element: app, depth: 0, maxDepth: 8, out: &result)
+        var visited = 0
+        walkAX(element: app, depth: 0, maxDepth: 8, visited: &visited, out: &result)
         return result
     }
 
-    private static func walkAX(element: AXUIElement, depth: Int, maxDepth: Int, out: inout [PromptButtonInfo]) {
-        if depth > maxDepth { return }
+    private static func walkAX(
+        element: AXUIElement,
+        depth: Int,
+        maxDepth: Int,
+        visited: inout Int,
+        out: inout [PromptButtonInfo]
+    ) {
+        if depth > maxDepth || visited >= 2000 { return }
+        visited += 1
 
         var roleRef: CFTypeRef?
         let role = (AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleRef) == .success)
@@ -325,21 +357,27 @@ enum AccessibilityInspector {
             if !label.isEmpty,
                AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &posRef) == .success,
                AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeRef) == .success,
-               let posVal = posRef, let sizeVal = sizeRef
+               let posVal = posRef, let sizeVal = sizeRef,
+               CFGetTypeID(posVal) == AXValueGetTypeID(),
+               CFGetTypeID(sizeVal) == AXValueGetTypeID()
             {
-                var pt = CGPoint.zero
-                var sz = CGSize.zero
-                AXValueGetValue(posVal as! AXValue, .cgPoint, &pt)
-                AXValueGetValue(sizeVal as! AXValue, .cgSize, &sz)
-                out.append(
-                    PromptButtonInfo(
-                        title: label,
-                        x: pt.x + sz.width / 2.0,
-                        y: pt.y + sz.height / 2.0,
-                        width: sz.width,
-                        height: sz.height
-                    )
-                )
+                let posAX = unsafeBitCast(posVal, to: AXValue.self)
+                let sizeAX = unsafeBitCast(sizeVal, to: AXValue.self)
+                if AXValueGetType(posAX) == .cgPoint, AXValueGetType(sizeAX) == .cgSize {
+                    var pt = CGPoint.zero
+                    var sz = CGSize.zero
+                    if AXValueGetValue(posAX, .cgPoint, &pt), AXValueGetValue(sizeAX, .cgSize, &sz) {
+                        out.append(
+                            PromptButtonInfo(
+                                title: label,
+                                x: pt.x + sz.width / 2.0,
+                                y: pt.y + sz.height / 2.0,
+                                width: sz.width,
+                                height: sz.height
+                            )
+                        )
+                    }
+                }
             }
         }
 
@@ -348,7 +386,8 @@ enum AccessibilityInspector {
            let children = childrenRef as? [AXUIElement]
         {
             for child in children {
-                walkAX(element: child, depth: depth + 1, maxDepth: maxDepth, out: &out)
+                if visited >= 2000 { break }
+                walkAX(element: child, depth: depth + 1, maxDepth: maxDepth, visited: &visited, out: &out)
             }
         }
     }

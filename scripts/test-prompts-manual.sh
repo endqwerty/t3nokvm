@@ -5,6 +5,16 @@ set -euo pipefail
 # during empirical testing of cgevent vs rfb (screensharingd) vs driverkit (Karabiner VirtualHIDDevice).
 
 PROMPT_TYPE="${1:-help}"
+PROBE_SERVICE="t3nokvm-prompt-probe"
+PROBE_ACCOUNT="t3nokvm-test"
+
+cleanup_probe_item() {
+  security delete-generic-password \
+    -a "$PROBE_ACCOUNT" \
+    -s "$PROBE_SERVICE" \
+    "$HOME/Library/Keychains/login.keychain-db" >/dev/null 2>&1 || true
+}
+trap cleanup_probe_item EXIT
 
 case "$PROMPT_TYPE" in
   security-agent)
@@ -17,9 +27,9 @@ case "$PROMPT_TYPE" in
     osascript -e 'tell application "System Events" to get name of first process'
     ;;
   keychain)
-    echo "Creating a temporary locked keychain item with strict ACL and reading it to trigger Keychain Access prompt..."
-    security add-generic-password -a "t3nokvm-test" -s "t3nokvm-prompt-probe" -w "probe-value" -U "$HOME/Library/Keychains/login.keychain-db" || true
-    security find-generic-password -a "t3nokvm-test" -s "t3nokvm-prompt-probe" -w "$HOME/Library/Keychains/login.keychain-db"
+    echo "Creating a temporary keychain item and reading it to trigger Keychain Access prompt..."
+    security add-generic-password -a "$PROBE_ACCOUNT" -s "$PROBE_SERVICE" -w "probe-value" "$HOME/Library/Keychains/login.keychain-db" || true
+    security find-generic-password -a "$PROBE_ACCOUNT" -s "$PROBE_SERVICE" -w "$HOME/Library/Keychains/login.keychain-db"
     ;;
   privacy-pane)
     echo "Opening System Settings > Privacy & Security > Accessibility..."

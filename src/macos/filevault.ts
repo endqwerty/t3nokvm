@@ -23,6 +23,12 @@ export async function getFileVaultStatus(exec: TargetExecutor): Promise<FileVaul
     ].join("; "),
   );
 
+  if (res.exitCode !== 0) {
+    throw new Error(
+      `Failed to query FileVault status on target "${exec.target.id}" (exit ${res.exitCode}): ${res.stderr.trim() || "no stderr"}`,
+    );
+  }
+
   const lines = Object.fromEntries(
     res.stdout
       .split(/\r?\n/)
@@ -38,6 +44,12 @@ export async function getFileVaultStatus(exec: TargetExecutor): Promise<FileVaul
   const arch = lines["ARCH"] ?? "unknown";
   const rawStatus = lines["FV"] ?? "";
   const enabled = /FileVault is On/i.test(rawStatus);
+  const disabled = /FileVault is Off/i.test(rawStatus);
+  if (!enabled && !disabled) {
+    throw new Error(
+      `Unable to determine FileVault status on target "${exec.target.id}" from fdesetup output: ${rawStatus.trim().slice(0, 200) || "(empty)"}`,
+    );
+  }
   const supportsAuthRestart = lines["AUTH_RESTART"] === "true";
   // Apple introduced native pre-boot SSH FileVault unlock on Apple Silicon in macOS 26 (Tahoe)
   const prebootSshSupported =
@@ -63,7 +75,21 @@ export async function triggerAuthenticatedReboot(
   exec: TargetExecutor,
   delayMinutes = 0,
 ): Promise<{ ok: boolean; output: string }> {
-  const fvStatus = await getFileVaultStatus(exec);
+  if (exec.target.mode === "ssh" && exec.target.sshHostKeyStrict === false) {
+    throw new Error(
+      `Refusing to send FileVault credentials over SSH for target "${exec.target.id}" with sshHostKeyStrict=false. Set sshHostKeyStrict: true first.`,
+    );
+  }
+
+  let fvStatus: FileVaultStatus;
+  try {
+    fvStatus = await getFileVaultStatus(exec);
+  } catch (err) {
+    return {
+      ok: false,
+      output: `Unable to verify FileVault status before authrestart; refusing to proceed: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
   if (fvStatus.enabled && !fvStatus.supportsAuthRestart) {
     return {
       ok: false,
@@ -102,7 +128,7 @@ export async function triggerAuthenticatedReboot(
   const delayFlag = delayMinutes > 0 ? `-delayminutes ${Math.round(delayMinutes)}` : "";
   const res = await exec.execShell(
     `sudo -n fdesetup authrestart -inputplist ${delayFlag}`,
-    { stdin: plist, timeoutMs: 15000 },
+    { stdin: plist, timeoutMs: 15000, nonLogin: true },
   );
 
   return {
@@ -175,35 +201,77 @@ export async function unlockPrebootFileVaultOverSsh(
   // Use python3 pty on POSIX hosts so password is passed via stdin pipe, never argv.
   // StrictHostKeyChecking=yes is unconditionally enforced before piping any FileVault secret.
   const pyScript = [
-    "import os, pty, select, subprocess, sys, time",
+    "import os, pty, select, signal, subprocess, sys, termios, time",
     "pw = sys.stdin.read()",
     "master, slave = pty.openpty()",
-    "cmd = ['ssh', '-tt', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=10', '-p', sys.argv[1], sys.argv[2]]",
-    "proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, close_fds=True)",
+    "try:",
+    "    attrs = termios.tcgetattr(slave)",
+    "    attrs[3] &= ~termios.ECHO",
+    "    termios.tcsetattr(slave, termios.TCSANOW, attrs)",
+    "except Exception:",
+    "    pass",
+    "cmd = ['ssh', '-tt', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=10', '-p', sys.argv[1], '--', sys.argv[2]]",
+    "proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, close_fds=True, start_new_session=True)",
     "os.close(slave)",
     "buf = b''",
     "sent = False",
+    "unlocked = False",
     "deadline = time.time() + 25",
-    "while time.time() < deadline:",
-    "    r, _, _ = select.select([master], [], [], 0.5)",
-    "    if master in r:",
+    "try:",
+    "    while time.time() < deadline:",
+    "        r, _, _ = select.select([master], [], [], 0.5)",
+    "        if master in r:",
+    "            try:",
+    "                chunk = os.read(master, 4096)",
+    "            except OSError:",
+    "                break",
+    "            if not chunk:",
+    "                break",
+    "            buf += chunk",
+    "            lower = buf.lower()",
+    "            if not sent:",
+    "                tail = lower.rsplit(b'\\n', 1)[-1]",
+    "                if b'passphrase' not in tail and tail.rstrip().endswith(b'password:'):",
+    "                    os.write(master, (pw + '\\n').encode('utf-8'))",
+    "                    sent = True",
+    "            if b'successfully unlocked' in lower:",
+    "                unlocked = True",
+    "                break",
+    "        if proc.poll() is not None:",
+    "            break",
+    "finally:",
+    "    try:",
+    "        os.close(master)",
+    "    except OSError:",
+    "        pass",
+    "    if proc.poll() is None:",
     "        try:",
-    "            chunk = os.read(master, 4096)",
+    "            os.killpg(proc.pid, signal.SIGTERM)",
     "        except OSError:",
-    "            break",
-    "        if not chunk: break",
-    "        buf += chunk",
-    "        lower = buf.lower()",
-    "        if not sent and (b'password:' in lower or b'passphrase' in lower):",
-    "            os.write(master, (pw + '\\n').encode('utf-8'))",
-    "            sent = True",
-    "        if b'successfully unlocked' in lower:",
-    "            break",
-    "    if proc.poll() is not None: break",
-    "os.close(master)",
-    "text = buf.decode('utf-8', 'replace')",
-    "print(text)",
-    "sys.exit(0 if 'successfully unlocked' in text.lower() else 1)",
+    "            try:",
+    "                proc.terminate()",
+    "            except OSError:",
+    "                pass",
+    "        try:",
+    "            proc.wait(timeout=2)",
+    "        except Exception:",
+    "            try:",
+    "                os.killpg(proc.pid, signal.SIGKILL)",
+    "            except OSError:",
+    "                try:",
+    "                    proc.kill()",
+    "                except OSError:",
+    "                    pass",
+    "            try:",
+    "                proc.wait(timeout=2)",
+    "            except Exception:",
+    "                pass",
+    "    else:",
+    "        try:",
+    "            proc.wait(timeout=1)",
+    "        except Exception:",
+    "            pass",
+    "sys.exit(0 if unlocked else 1)",
   ].join("\n");
 
   const dest = `${user}@${target.host}`;
@@ -223,6 +291,6 @@ export async function unlockPrebootFileVaultOverSsh(
 
   return {
     state: "failed",
-    message: `Pre-boot FileVault unlock failed on ${target.host}: ${(unlock.stdout + " " + unlock.stderr).trim()}`,
+    message: `Pre-boot FileVault unlock failed on ${target.host} (exit ${unlock.exitCode}).`,
   };
 }

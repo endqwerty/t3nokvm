@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Security
 
@@ -18,6 +19,8 @@ struct KeychainUnlockPayload: Codable {
 }
 
 enum KeychainService {
+    private static let maxStdinBytes = 4096
+
     private static func expandPath(_ raw: String) -> String {
         return (raw as NSString).expandingTildeInPath
     }
@@ -57,10 +60,33 @@ enum KeychainService {
     /// so the secret never appears in `ps` / process argv.
     static func unlockFromStdin(path rawPath: String) -> KeychainUnlockPayload {
         let path = expandPath(rawPath)
-        let rawData = FileHandle.standardInput.readDataToEndOfFile()
-        var password = String(data: rawData, encoding: .utf8) ?? ""
-        while password.hasSuffix("\n") || password.hasSuffix("\r") {
-            password.removeLast()
+
+        guard var bytes = readBoundedStdinBytes() else {
+            return KeychainUnlockPayload(
+                path: path,
+                unlocked: false,
+                statusCode: errSecParam,
+                message: "Keychain password input exceeds \(maxStdinBytes) bytes limit"
+            )
+        }
+        defer {
+            bytes.withUnsafeMutableBufferPointer { buffer in
+                if let base = buffer.baseAddress {
+                    _ = memset(base, 0, buffer.count)
+                }
+            }
+            for index in bytes.indices {
+                bytes[index] = 0
+            }
+        }
+
+        // Strip exactly one protocol line terminator (\n or \r\n), preserving any
+        // bytes that are part of the password itself.
+        if bytes.last == 0x0A {
+            bytes.removeLast()
+            if bytes.last == 0x0D {
+                bytes.removeLast()
+            }
         }
 
         var kc: SecKeychain?
@@ -74,9 +100,10 @@ enum KeychainService {
             )
         }
 
-        let unlockStatus: OSStatus = password.withCString { cstr in
-            let len = UInt32(strlen(cstr))
-            return SecKeychainUnlock(keychain, len, cstr, true)
+        let unlockStatus: OSStatus = bytes.withUnsafeBufferPointer { buffer in
+            let length = UInt32(buffer.count)
+            let passwordPtr = buffer.baseAddress.map { UnsafeRawPointer($0) }
+            return SecKeychainUnlock(keychain, length, passwordPtr, true)
         }
 
         if unlockStatus == errSecSuccess {
@@ -94,5 +121,18 @@ enum KeychainService {
             statusCode: unlockStatus,
             message: "SecKeychainUnlock failed with OSStatus \(unlockStatus)"
         )
+    }
+
+    private static func readBoundedStdinBytes() -> [UInt8]? {
+        var bytes: [UInt8] = []
+        let handle = FileHandle.standardInput
+        while bytes.count <= maxStdinBytes {
+            let remaining = maxStdinBytes + 1 - bytes.count
+            let chunk = handle.readData(ofLength: remaining)
+            if chunk.isEmpty { break }
+            bytes.append(contentsOf: chunk)
+        }
+        guard bytes.count <= maxStdinBytes else { return nil }
+        return bytes
     }
 }

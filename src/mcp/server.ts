@@ -1,5 +1,8 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { existsSync, lstatSync, realpathSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, isAbsolute, join, relative, resolve as resolvePath } from "node:path";
 import { z } from "zod";
 import { BackendTypeSchema, type T3NoKVMConfig } from "../config/schema.js";
 import {
@@ -41,6 +44,8 @@ import {
 import {
   detectProtectedPrompts,
   inspectActivePrompts,
+  inspectFocus,
+  type FocusInspectionResult,
   type PromptInspectionResult,
 } from "../macos/prompts.js";
 import { executePowerCycle } from "../power/provider.js";
@@ -50,11 +55,137 @@ import { PolicyEngine, type Capability } from "../security/policy.js";
 import { inspectTargetSecretWarnings } from "../security/secrets.js";
 import { TargetExecutor } from "../transport/target.js";
 import { runMacVerificationSuite } from "../verify/runner.js";
+import { resolveVerificationScenarioIds } from "../verify/scenarios.js";
 
 export interface CreateServerOptions {
   config?: T3NoKVMConfig;
   actor?: string;
   inspectPrompts?: (exec: TargetExecutor) => Promise<PromptInspectionResult>;
+  inspectFocus?: (exec: TargetExecutor) => Promise<FocusInspectionResult>;
+}
+
+function isPathInside(parent: string, candidate: string): boolean {
+  const rel = relative(parent, candidate);
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
+function assertNoSymlinkComponents(base: string, targetPath: string): void {
+  const rel = relative(base, targetPath);
+  if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) {
+    return;
+  }
+  let current = base;
+  for (const segment of rel.split(/[\\/]+/).filter(Boolean)) {
+    current = join(current, segment);
+    let stat;
+    try {
+      stat = lstatSync(current);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+        break;
+      }
+      throw err;
+    }
+    if (stat.isSymbolicLink()) {
+      throw new Error("Invalid outputDir: path must not contain symlinks.");
+    }
+  }
+}
+
+function resolveSafeVerificationOutputDir(
+  outputDir: string | undefined,
+  targetId: string,
+): string {
+  const raw = outputDir ?? join("verify-reports", `${targetId}-${Date.now()}`);
+  if (typeof raw !== "string" || raw.length === 0) {
+    throw new Error("Invalid outputDir: must be a non-empty path.");
+  }
+  if (raw.includes("\0")) {
+    throw new Error("Invalid outputDir: must not contain NUL bytes.");
+  }
+  if (raw.split(/[\\/]+/).some((segment) => segment === "..")) {
+    throw new Error("Invalid outputDir: path traversal ('..') is not allowed.");
+  }
+
+  const cwdLogical = resolvePath(process.cwd());
+  const tmpLogical = resolvePath(tmpdir());
+  const resolved = isAbsolute(raw) ? resolvePath(raw) : resolvePath(cwdLogical, raw);
+
+  const roots = [cwdLogical, tmpLogical].map((logical) => {
+    let real = logical;
+    try {
+      real = realpathSync(logical);
+    } catch {
+      // Fall back to the resolved path when the root cannot be canonicalized.
+    }
+    return { logical, real };
+  });
+
+  const matchedRoot = roots.find(
+    (root) => isPathInside(root.logical, resolved) || isPathInside(root.real, resolved),
+  );
+  if (!matchedRoot) {
+    throw new Error(
+      "Invalid outputDir: must resolve inside the current working directory or the OS temporary directory.",
+    );
+  }
+
+  const walkBase = isPathInside(matchedRoot.logical, resolved)
+    ? matchedRoot.logical
+    : matchedRoot.real;
+  assertNoSymlinkComponents(walkBase, resolved);
+
+  try {
+    const targetStat = lstatSync(resolved);
+    if (targetStat.isSymbolicLink()) {
+      throw new Error("Invalid outputDir: path must not contain symlinks.");
+    }
+    if (!targetStat.isDirectory()) {
+      throw new Error("Invalid outputDir: path exists and is not a directory.");
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw err;
+    }
+  }
+
+  let existingAncestor = resolved;
+  while (!existsSync(existingAncestor)) {
+    const parent = dirname(existingAncestor);
+    if (parent === existingAncestor) {
+      break;
+    }
+    existingAncestor = parent;
+  }
+  const realAncestor = realpathSync(existingAncestor);
+  if (!isPathInside(matchedRoot.real, realAncestor)) {
+    throw new Error("Invalid outputDir: resolved path escapes the allowed directory.");
+  }
+
+  return resolved;
+}
+
+function sanitizeSecurityWarnings(warnings: string[]): string[] {
+  const safe: string[] = [];
+  const seen = new Set<string>();
+  for (const warning of warnings) {
+    let safeMessage: string;
+    if (/\benv\b|environment/i.test(warning)) {
+      safeMessage =
+        "Security warning: an environment variable secret reference is configured. Environment variables expose credentials to child processes and co-located agents. Prefer macOS Keychain, 1Password, or an owner-only file secret reference.";
+    } else if (/\bfile\b|chmod|mode\s+0?[0-7]+/i.test(warning)) {
+      safeMessage =
+        "Security warning: a file secret reference has overly permissive filesystem permissions. Restrict the secret file to owner-only mode 0600.";
+    } else {
+      safeMessage =
+        "Security warning: a configured secret reference should be hardened. Prefer macOS Keychain, 1Password, or an owner-only file secret reference.";
+    }
+    if (!seen.has(safeMessage)) {
+      seen.add(safeMessage);
+      safe.push(safeMessage);
+    }
+  }
+  return safe;
 }
 
 export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServer {
@@ -63,7 +194,7 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
 
   const server = new McpServer({
     name: "t3nokvm",
-    version: "0.2.0",
+    version: "0.3.0",
   });
 
   function createPolicy(config: T3NoKVMConfig): PolicyEngine {
@@ -160,12 +291,35 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
     }
 
     const promptCheck = await detectProtectedPrompts(exec, options.inspectPrompts);
-    const cap: Capability = promptCheck.protectedActive ? "protected-prompt" : "input";
+    let focus: FocusInspectionResult | null = null;
+    let focusError: string | undefined;
+    let focusProtected = false;
+    if (!promptCheck.protectedActive) {
+      try {
+        focus = await (options.inspectFocus ?? inspectFocus)(exec);
+        focusProtected =
+          focus.available && (focus.isSecureTextField || focus.ownedByProtectedAuth);
+      } catch (err) {
+        focusError = err instanceof Error ? err.message : String(err);
+      }
+    }
+    const protectedActive = promptCheck.protectedActive || focusProtected;
+    const cap: Capability = protectedActive ? "protected-prompt" : "input";
+    const focusReason = focusProtected
+      ? `Protected focus detected (isSecureTextField=${Boolean(focus?.isSecureTextField)}, ownedByProtectedAuth=${Boolean(focus?.ownedByProtectedAuth)}, verifiedCodeSignature=${String(focus?.verifiedCodeSignature ?? "unknown")}).`
+      : focus
+        ? `Focus inspection did not require protected context (available=${focus.available}).`
+        : promptCheck.protectedActive
+          ? "Focus inspection skipped because a protected prompt is already active."
+          : `Focus inspection failed (${focusError ?? "unavailable"}).`;
+    const reason = `${promptCheck.reason} ${focusReason}`;
     const fullMeta = {
       ...metadata,
-      protectedContext: promptCheck.protectedActive,
+      protectedContext: protectedActive,
       promptInspectionAvailable: promptCheck.available,
       promptFailClosed: promptCheck.failClosed,
+      focusProtected,
+      focusInspectionAvailable: focus?.available ?? false,
     };
 
     const decision = policy.evaluate(cap, target.id);
@@ -176,7 +330,7 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
         action,
         capability: cap,
         decision: "deny",
-        reason: `${decision.reason} [${promptCheck.reason}]`,
+        reason: `${decision.reason} [${reason}]`,
         metadata: fullMeta,
       });
       throw new Error(`Policy denied "${action}": ${decision.reason}`);
@@ -188,11 +342,11 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
       action,
       capability: cap,
       decision: "allow",
-      reason: `${decision.reason} [${promptCheck.reason}]`,
+      reason: `${decision.reason} [${reason}]`,
       metadata: fullMeta,
     });
 
-    return { config, exec, audit, policy, protectedActive: promptCheck.protectedActive };
+    return { config, exec, audit, policy, protectedActive };
   }
 
   // 1. mac_status
@@ -222,7 +376,9 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
                 killSwitchActive: policy.isKilled(),
                 activeLeases: policy.listActiveLeases(),
                 leasesIntegrity: policy.verifyLeasesIntegrity(),
-                securityWarnings: inspectTargetSecretWarnings(exec.target),
+                securityWarnings: sanitizeSecurityWarnings(
+                  inspectTargetSecretWarnings(exec.target),
+                ),
                 health,
                 keychain,
                 filevault,
@@ -476,27 +632,20 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
   // 10. mac_keychain_unlock
   server.tool(
     "mac_keychain_unlock",
-    "Unlock macOS login.keychain-db using the owner-brokered password without exposing it to the agent, and optionally harden settings to stop disconnects and codesign from locking or prompting.",
+    "Unlock macOS login.keychain-db using the owner-brokered password without exposing it to the agent, and optionally harden settings to stop disconnects and sleep from locking the keychain.",
     {
       target: z.string().optional(),
       harden: z
         .boolean()
         .optional()
         .describe("Disable sleep/idle auto-lock on login.keychain-db"),
-      configurePartitionList: z
-        .boolean()
-        .optional()
-        .describe("Configure apple-tool:,apple:,codesign: partition list to stop codesign Keychain prompts"),
     },
-    async ({ target, harden, configurePartitionList }) => {
+    async ({ target, harden }) => {
       const { exec } = guard("keychain", "mac_keychain_unlock", target, {
         harden: Boolean(harden),
-        configurePartitionList: Boolean(configurePartitionList),
       });
       const unlocked = await unlockKeychain(exec);
-      const hardened = harden
-        ? await hardenHeadlessKeychain(exec, { configurePartitionList })
-        : null;
+      const hardened = harden ? await hardenHeadlessKeychain(exec) : null;
       const status = await getKeychainStatus(exec);
       return {
         content: [
@@ -622,15 +771,39 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
       scenarioIds: z.array(z.string()).optional(),
     },
     async ({ target, outputDir, includeDestructive, scenarioIds }) => {
-      const { exec } = guard("protected-prompt", "mac_verify_prompts", target, {
+      const selectedScenarioIds = resolveVerificationScenarioIds(scenarioIds);
+      const requestedOutDir =
+        outputDir !== undefined
+          ? resolveSafeVerificationOutputDir(outputDir, target ?? "")
+          : undefined;
+      const verifyMeta = {
         includeDestructive: Boolean(includeDestructive),
-        scenarioIds,
-      });
-      const outDir = outputDir ?? `./verify-reports/${exec.target.id}-${Date.now()}`;
+        scenarioIds: selectedScenarioIds,
+      };
+      const { exec } = guard("protected-prompt", "mac_verify_prompts", target, verifyMeta);
+      if (selectedScenarioIds.includes("virtual-display-headless")) {
+        guard("virtual-display", "mac_verify_prompts", target, verifyMeta);
+      }
+      if (
+        includeDestructive &&
+        selectedScenarioIds.includes("pboard-hang-immunity-and-recovery")
+      ) {
+        guard("service-recovery", "mac_verify_prompts", target, verifyMeta);
+      }
+      if (includeDestructive && exec.target.loginPasswordRef) {
+        if (selectedScenarioIds.includes("keychain-status-unlock-and-hardening")) {
+          guard("keychain", "mac_verify_prompts", target, verifyMeta);
+        }
+        if (selectedScenarioIds.includes("lock-screen-capture-and-unlock")) {
+          guard("unlock-session", "mac_verify_prompts", target, verifyMeta);
+        }
+      }
+      const outDir =
+        requestedOutDir ?? resolveSafeVerificationOutputDir(undefined, exec.target.id);
       const { report, jsonPath, markdownPath } = await runMacVerificationSuite(exec, {
         outputDir: outDir,
         includeDestructive,
-        scenarioIds,
+        scenarioIds: selectedScenarioIds,
       });
       return {
         content: [

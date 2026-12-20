@@ -2,12 +2,21 @@ import {
   createHmac,
   createPrivateKey,
   createPublicKey,
+  randomUUID,
   sign as cryptoSign,
   timingSafeEqual,
   verify as cryptoVerify,
 } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { basename, dirname, join } from "node:path";
 import type { PolicyMode } from "../config/schema.js";
 
 export type Capability =
@@ -36,6 +45,8 @@ export const ALL_CAPABILITIES: readonly Capability[] = [
 ] as const;
 
 export const MAX_LEASE_MINUTES = 60;
+
+export const STANDARD_NON_LEASE_CAPABILITIES = new Set<Capability>(["input"]);
 
 const VALID_CAPABILITY_SET = new Set<string>(ALL_CAPABILITIES);
 
@@ -101,7 +112,7 @@ export interface CapabilityLease {
 }
 
 export interface SignedLeasesEnvelope {
-  version: 1;
+  version: 1 | 2;
   algorithm: "ed25519" | "hmac-sha256";
   leases: CapabilityLease[];
   signature: string;
@@ -126,15 +137,6 @@ export interface PolicyEngineOptions {
   ownerPublicKeyFile?: string;
 }
 
-const ELEVATED_CAPABILITIES = new Set<Capability>([
-  "protected-prompt",
-  "unlock-session",
-  "keychain",
-  "filevault",
-  "clipboard",
-  "power-cycle",
-]);
-
 function canonicalizeJson(value: unknown): string {
   if (value === null || typeof value !== "object") {
     return JSON.stringify(value);
@@ -150,22 +152,48 @@ function canonicalizeJson(value: unknown): string {
 }
 
 function isPemPrivateKey(raw: string): boolean {
-  return raw.includes("BEGIN PRIVATE KEY");
+  return /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(raw);
 }
 
 function isPemPublicKey(raw: string): boolean {
-  return raw.includes("BEGIN PUBLIC KEY");
+  return /-----BEGIN [A-Z0-9 ]*PUBLIC KEY-----/.test(raw);
 }
 
-export function computeLeasesEd25519(leases: CapabilityLease[], privateKeyPem: string): string {
+function assertNotPemHmacSecret(key: string): void {
+  if (isPemPublicKey(key) || isPemPrivateKey(key)) {
+    throw new Error("PEM public or private keys cannot be used as HMAC secrets.");
+  }
+}
+
+function signingPayload(
+  version: 1 | 2,
+  algorithm: "ed25519" | "hmac-sha256",
+  leases: CapabilityLease[],
+): string {
+  if (version === 2) {
+    return canonicalizeJson({ version: 2, algorithm, leases });
+  }
+  return canonicalizeJson(leases);
+}
+
+export function computeLeasesEd25519(
+  leases: CapabilityLease[],
+  privateKeyPem: string,
+  version: 1 | 2 = 1,
+): string {
   const privateKey = createPrivateKey(privateKeyPem);
-  return cryptoSign(null, Buffer.from(canonicalizeJson(leases), "utf8"), privateKey).toString("base64");
+  return cryptoSign(
+    null,
+    Buffer.from(signingPayload(version, "ed25519", leases), "utf8"),
+    privateKey,
+  ).toString("base64");
 }
 
 export function verifyLeasesEd25519(
   leases: CapabilityLease[],
   signatureBase64: string,
   publicKeyPem: string,
+  version: 1 | 2 = 1,
 ): boolean {
   try {
     const publicKey = isPemPrivateKey(publicKeyPem)
@@ -173,25 +201,41 @@ export function verifyLeasesEd25519(
       : createPublicKey(publicKeyPem);
     const sig = Buffer.from(signatureBase64, "base64");
     if (sig.length !== 64) return false;
-    return cryptoVerify(null, Buffer.from(canonicalizeJson(leases), "utf8"), publicKey, sig);
+    return cryptoVerify(
+      null,
+      Buffer.from(signingPayload(version, "ed25519", leases), "utf8"),
+      publicKey,
+      sig,
+    );
   } catch {
     return false;
   }
 }
 
-export function computeLeasesHmac(leases: CapabilityLease[], key: string): string {
-  return createHmac("sha256", key).update(canonicalizeJson(leases), "utf8").digest("hex");
+export function computeLeasesHmac(
+  leases: CapabilityLease[],
+  key: string,
+  version: 1 | 2 = 1,
+): string {
+  assertNotPemHmacSecret(key);
+  return createHmac("sha256", key)
+    .update(signingPayload(version, "hmac-sha256", leases), "utf8")
+    .digest("hex");
 }
 
 export function verifyLeasesHmac(
   leases: CapabilityLease[],
   signatureHex: string,
   key: string,
+  version: 1 | 2 = 1,
 ): boolean {
+  if (isPemPublicKey(key) || isPemPrivateKey(key)) {
+    return false;
+  }
   if (!/^[0-9a-f]{64}$/i.test(signatureHex)) {
     return false;
   }
-  const expected = computeLeasesHmac(leases, key);
+  const expected = computeLeasesHmac(leases, key, version);
   const a = Buffer.from(expected, "hex");
   const b = Buffer.from(signatureHex.toLowerCase(), "hex");
   if (a.length !== b.length) return false;
@@ -214,11 +258,41 @@ function isSignedEnvelope(parsed: unknown): parsed is SignedLeasesEnvelope {
   }
   const obj = parsed as Record<string, unknown>;
   return (
-    obj["version"] === 1 &&
+    (obj["version"] === 1 || obj["version"] === 2) &&
     (obj["algorithm"] === "ed25519" || obj["algorithm"] === "hmac-sha256") &&
     Array.isArray(obj["leases"]) &&
     typeof obj["signature"] === "string"
   );
+}
+
+function isPathPresent(path: string): boolean {
+  try {
+    lstatSync(path);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return false;
+    }
+    return true;
+  }
+}
+
+function atomicWriteFile(filePath: string, content: string, mode: number): void {
+  const dir = dirname(filePath);
+  mkdirSync(dir, { recursive: true });
+  const tempPath = join(dir, `.${basename(filePath)}.${randomUUID()}.tmp`);
+  try {
+    writeFileSync(tempPath, content, { mode });
+    renameSync(tempPath, filePath);
+  } catch (err) {
+    try {
+      unlinkSync(tempPath);
+    } catch {
+      // Temp file was never created or already renamed.
+    }
+    throw err;
+  }
 }
 
 export class PolicyEngine {
@@ -238,14 +312,14 @@ export class PolicyEngine {
   }
 
   isSystemKilled(): boolean {
-    return Boolean(this.systemKillSwitchFile && existsSync(this.systemKillSwitchFile));
+    return Boolean(this.systemKillSwitchFile && isPathPresent(this.systemKillSwitchFile));
   }
 
   getActiveKillSwitchPath(): string | null {
-    if (this.systemKillSwitchFile && existsSync(this.systemKillSwitchFile)) {
+    if (this.systemKillSwitchFile && isPathPresent(this.systemKillSwitchFile)) {
       return this.systemKillSwitchFile;
     }
-    if (existsSync(this.killSwitchFile)) {
+    if (isPathPresent(this.killSwitchFile)) {
       return this.killSwitchFile;
     }
     return null;
@@ -265,171 +339,165 @@ export class PolicyEngine {
   }
 
   disengageKillSwitch(): void {
-    if (existsSync(this.killSwitchFile)) {
+    try {
       unlinkSync(this.killSwitchFile);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+        throw err;
+      }
     }
   }
 
-  verifyLeasesIntegrity(): LeasesIntegrityStatus {
+  private readAndVerifyLeases(): {
+    integrity: LeasesIntegrityStatus;
+    leases: CapabilityLease[];
+  } {
     const keyConfigured = Boolean(this.ownerPublicKeyFile || this.ownerKeyFile);
-    if (!existsSync(this.leasesFile)) {
-      return {
-        valid: true,
-        signed: false,
-        keyConfigured,
-        reason: "No leases file present.",
-      };
+    const fail = (reason: string): { integrity: LeasesIntegrityStatus; leases: CapabilityLease[] } => ({
+      integrity: { valid: false, signed: false, keyConfigured, reason },
+      leases: [],
+    });
+
+    let stat;
+    try {
+      stat = lstatSync(this.leasesFile);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        return {
+          integrity: {
+            valid: true,
+            signed: false,
+            keyConfigured,
+            reason: "No leases file present.",
+          },
+          leases: [],
+        };
+      }
+      return fail(
+        `Unable to access leases.json (fail-closed): ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+
+    if (stat.isSymbolicLink()) {
+      return fail("leases.json is a symlink (fail-closed).");
+    }
+    if (!stat.isFile()) {
+      return fail("leases.json is not a regular file (fail-closed).");
     }
 
     let parsed: unknown;
     try {
       parsed = JSON.parse(readFileSync(this.leasesFile, "utf8")) as unknown;
     } catch {
-      return {
-        valid: false,
-        signed: false,
-        keyConfigured,
-        reason: "Failed to parse leases.json (fail-closed).",
-      };
+      return fail("Failed to parse leases.json (fail-closed).");
     }
+
+    const envelope = isSignedEnvelope(parsed) ? parsed : null;
+    const verified = (reason: string, leases: CapabilityLease[]) => ({
+      integrity: { valid: true, signed: true, keyConfigured: true, reason },
+      leases,
+    });
 
     if (this.ownerPublicKeyFile) {
       const pubKey = readOwnerSigningKey(this.ownerPublicKeyFile);
       if (!pubKey || !isPemPublicKey(pubKey)) {
-        return {
-          valid: false,
-          signed: isSignedEnvelope(parsed),
-          keyConfigured: true,
-          reason: `Owner Ed25519 public key is unreadable or invalid at ${this.ownerPublicKeyFile} (fail-closed).`,
-        };
+        return fail(
+          `Owner Ed25519 public key is unreadable or invalid at ${this.ownerPublicKeyFile} (fail-closed).`,
+        );
       }
-      if (!isSignedEnvelope(parsed) || parsed.algorithm !== "ed25519") {
-        return {
-          valid: false,
-          signed: isSignedEnvelope(parsed),
-          keyConfigured: true,
-          reason: "leases.json is not signed with Ed25519 while an owner public key is configured (fail-closed).",
-        };
+      if (!envelope || envelope.algorithm !== "ed25519") {
+        return fail(
+          "leases.json is not signed with Ed25519 while an owner public key is configured (fail-closed).",
+        );
       }
-      if (!verifyLeasesEd25519(parsed.leases, parsed.signature, pubKey)) {
-        return {
-          valid: false,
-          signed: true,
-          keyConfigured: true,
-          reason: "Ed25519 signature verification failed for leases.json (possible tampering; fail-closed).",
-        };
+      if (!verifyLeasesEd25519(envelope.leases, envelope.signature, pubKey, envelope.version)) {
+        return fail(
+          "Ed25519 signature verification failed for leases.json (possible tampering; fail-closed).",
+        );
       }
-      return {
-        valid: true,
-        signed: true,
-        keyConfigured: true,
-        reason: "Ed25519 signature verified.",
-      };
+      return verified("Ed25519 signature verified.", envelope.leases);
     }
 
     if (this.ownerKeyFile) {
       const key = readOwnerSigningKey(this.ownerKeyFile);
       if (!key) {
-        return {
-          valid: false,
-          signed: isSignedEnvelope(parsed),
-          keyConfigured: true,
-          reason: `Owner signing key is unreadable or missing at ${this.ownerKeyFile} (fail-closed).`,
-        };
+        return fail(
+          `Owner signing key is unreadable or missing at ${this.ownerKeyFile} (fail-closed).`,
+        );
       }
-      if (!isSignedEnvelope(parsed)) {
-        return {
-          valid: false,
-          signed: false,
-          keyConfigured: true,
-          reason: "leases.json is unsigned while an owner signing key is configured (fail-closed).",
-        };
+      if (isPemPublicKey(key)) {
+        return fail(
+          "Owner signing key file contains a PEM public key and cannot be used as a signing or HMAC secret (fail-closed).",
+        );
       }
       if (isPemPrivateKey(key)) {
-        if (parsed.algorithm !== "ed25519" || !verifyLeasesEd25519(parsed.leases, parsed.signature, key)) {
-          return {
-            valid: false,
-            signed: true,
-            keyConfigured: true,
-            reason: "Ed25519 signature verification failed for leases.json (possible tampering; fail-closed).",
-          };
+        if (
+          !envelope ||
+          envelope.algorithm !== "ed25519" ||
+          !verifyLeasesEd25519(envelope.leases, envelope.signature, key, envelope.version)
+        ) {
+          return fail(
+            "Ed25519 signature verification failed for leases.json (possible tampering; fail-closed).",
+          );
         }
-        return {
-          valid: true,
-          signed: true,
-          keyConfigured: true,
-          reason: "Ed25519 signature verified.",
-        };
+        return verified("Ed25519 signature verified.", envelope.leases);
       }
-      if (parsed.algorithm !== "hmac-sha256" || !verifyLeasesHmac(parsed.leases, parsed.signature, key)) {
-        return {
-          valid: false,
-          signed: true,
-          keyConfigured: true,
-          reason: "HMAC-SHA256 signature verification failed for leases.json (possible tampering; fail-closed).",
-        };
+      if (!envelope) {
+        return fail(
+          "leases.json is unsigned while an owner signing key is configured (fail-closed).",
+        );
       }
-      return {
-        valid: true,
-        signed: true,
-        keyConfigured: true,
-        reason: "HMAC-SHA256 signature verified.",
-      };
+      if (
+        envelope.algorithm !== "hmac-sha256" ||
+        !verifyLeasesHmac(envelope.leases, envelope.signature, key, envelope.version)
+      ) {
+        return fail(
+          "HMAC-SHA256 signature verification failed for leases.json (possible tampering; fail-closed).",
+        );
+      }
+      return verified("HMAC-SHA256 signature verified.", envelope.leases);
     }
 
-    if (isSignedEnvelope(parsed)) {
-      return {
-        valid: true,
-        signed: true,
-        keyConfigured: false,
-        reason: "Signed envelope present (no owner signing key configured for verification).",
-      };
+    if (envelope) {
+      return fail(
+        "Signed leases.json envelope present but no owner verification key is configured (fail-closed).",
+      );
     }
     if (Array.isArray(parsed)) {
       return {
-        valid: true,
-        signed: false,
-        keyConfigured: false,
-        reason: "Unsigned leases file (same-user mode without owner signing key).",
+        integrity: {
+          valid: true,
+          signed: false,
+          keyConfigured: false,
+          reason: "Unsigned leases file (same-user mode without owner signing key).",
+        },
+        leases: parsed as CapabilityLease[],
       };
     }
-    return {
-      valid: false,
-      signed: false,
-      keyConfigured: false,
-      reason: "Invalid leases.json format.",
-    };
+    return fail("Invalid leases.json format.");
+  }
+
+  verifyLeasesIntegrity(): LeasesIntegrityStatus {
+    return this.readAndVerifyLeases().integrity;
   }
 
   listActiveLeases(now = new Date()): CapabilityLease[] {
-    if (!existsSync(this.leasesFile)) return [];
-    const integrity = this.verifyLeasesIntegrity();
+    const { integrity, leases } = this.readAndVerifyLeases();
     if (!integrity.valid) {
       return [];
     }
-    try {
-      const parsed = JSON.parse(readFileSync(this.leasesFile, "utf8")) as unknown;
-      const leases: CapabilityLease[] = isSignedEnvelope(parsed)
-        ? parsed.leases
-        : Array.isArray(parsed)
-          ? (parsed as CapabilityLease[])
-          : [];
-
-      const nowMs = now.getTime();
-      return leases.filter(
-        (l) =>
-          l &&
-          typeof l.expiresAt === "string" &&
-          Array.isArray(l.capabilities) &&
-          Date.parse(l.expiresAt) > nowMs,
-      );
-    } catch {
-      return [];
-    }
+    const nowMs = now.getTime();
+    return leases.filter(
+      (l) =>
+        l &&
+        typeof l.expiresAt === "string" &&
+        Array.isArray(l.capabilities) &&
+        Date.parse(l.expiresAt) > nowMs,
+    );
   }
 
   private writeLeasesFile(leases: CapabilityLease[]): void {
-    mkdirSync(dirname(this.leasesFile), { recursive: true });
     if (this.ownerKeyFile || this.ownerPublicKeyFile) {
       if (!this.ownerKeyFile) {
         throw new Error(
@@ -442,27 +510,28 @@ export class PolicyEngine {
           `Cannot write signed leases: owner signing key at ${this.ownerKeyFile} is missing or unreadable.`,
         );
       }
+      if (isPemPublicKey(key)) {
+        throw new Error(
+          "Cannot write signed leases: owner key file contains a PEM public key, which cannot be used as an HMAC secret.",
+        );
+      }
       const envelope: SignedLeasesEnvelope = isPemPrivateKey(key)
         ? {
-            version: 1,
+            version: 2,
             algorithm: "ed25519",
             leases,
-            signature: computeLeasesEd25519(leases, key),
+            signature: computeLeasesEd25519(leases, key, 2),
           }
         : {
-            version: 1,
+            version: 2,
             algorithm: "hmac-sha256",
             leases,
-            signature: computeLeasesHmac(leases, key),
+            signature: computeLeasesHmac(leases, key, 2),
           };
-      writeFileSync(this.leasesFile, JSON.stringify(envelope, null, 2) + "\n", {
-        mode: 0o644,
-      });
+      atomicWriteFile(this.leasesFile, JSON.stringify(envelope, null, 2) + "\n", 0o644);
       return;
     }
-    writeFileSync(this.leasesFile, JSON.stringify(leases, null, 2) + "\n", {
-      mode: 0o600,
-    });
+    atomicWriteFile(this.leasesFile, JSON.stringify(leases, null, 2) + "\n", 0o600);
   }
 
   grantLease(input: {
@@ -472,15 +541,43 @@ export class PolicyEngine {
     grantedBy?: string;
     reason?: string;
   }): CapabilityLease {
+    const { integrity, leases } = this.readAndVerifyLeases();
+    if (!integrity.valid) {
+      throw new Error(
+        `Refusing to grant lease: leases.json failed integrity verification: ${integrity.reason}`,
+      );
+    }
+
+    const capabilities = parseScopedCapabilities(input.capabilities as unknown);
+    const target = typeof input.target === "string" ? input.target.trim() : "";
+    if (!target || target === "*") {
+      throw new Error(
+        `Invalid lease target "${String(input.target)}". Specify a single configured target; wildcard "*" and empty targets are forbidden.`,
+      );
+    }
+    if (
+      typeof input.durationSeconds !== "number" ||
+      !Number.isFinite(input.durationSeconds) ||
+      input.durationSeconds <= 0 ||
+      input.durationSeconds > MAX_LEASE_MINUTES * 60
+    ) {
+      throw new Error(
+        `Invalid lease duration ${String(input.durationSeconds)}s. Must be greater than 0 and at most ${MAX_LEASE_MINUTES * 60}s (${MAX_LEASE_MINUTES} minutes).`,
+      );
+    }
+
     const now = new Date();
-    const active = this.listActiveLeases(now);
+    const nowMs = now.getTime();
+    const active = leases.filter(
+      (l) => l && typeof l.expiresAt === "string" && Date.parse(l.expiresAt) > nowMs,
+    );
     const lease: CapabilityLease = {
-      id: `lease_${now.getTime()}_${Math.random().toString(36).slice(2, 8)}`,
-      capabilities: input.capabilities,
-      target: input.target,
+      id: `lease_${randomUUID()}`,
+      capabilities,
+      target,
       grantedBy: input.grantedBy ?? "owner-cli",
       grantedAt: now.toISOString(),
-      expiresAt: new Date(now.getTime() + input.durationSeconds * 1000).toISOString(),
+      expiresAt: new Date(nowMs + input.durationSeconds * 1000).toISOString(),
       reason: input.reason,
     };
     active.push(lease);
@@ -489,7 +586,7 @@ export class PolicyEngine {
   }
 
   revokeAllLeases(): void {
-    if (existsSync(this.leasesFile)) {
+    if (isPathPresent(this.leasesFile)) {
       this.writeLeasesFile([]);
     }
   }
@@ -525,7 +622,7 @@ export class PolicyEngine {
     }
 
     if (this.mode === "standard") {
-      if (!ELEVATED_CAPABILITIES.has(capability)) {
+      if (STANDARD_NON_LEASE_CAPABILITIES.has(capability)) {
         return {
           allowed: true,
           reason: `Standard non-elevated capability "${capability}" allowed.`,
@@ -567,9 +664,7 @@ export class PolicyEngine {
   ): CapabilityLease | undefined {
     const active = this.listActiveLeases(now);
     return active.find(
-      (lease) =>
-        (lease.target === "*" || lease.target === target) &&
-        lease.capabilities.includes(capability),
+      (lease) => lease.target === target && lease.capabilities.includes(capability),
     );
   }
 }

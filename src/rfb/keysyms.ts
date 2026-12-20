@@ -44,13 +44,29 @@ export const NAMED_KEYSYMS: Record<string, number> = {
   f12: 0xffc9,
 };
 
+const MAX_SHORTCUT_KEYS = 8;
+
+function isRejectedControlCodePoint(code: number): boolean {
+  if (code === 0x0a || code === 0x0d || code === 0x09) return false;
+  return code < 0x20 || code === 0x7f;
+}
+
 export function keyNameToKeysym(name: string): number {
-  const lower = name.trim().toLowerCase();
-  if (lower in NAMED_KEYSYMS) {
+  const trimmed = name.trim();
+  const lower = trimmed.toLowerCase();
+  if (Object.hasOwn(NAMED_KEYSYMS, lower)) {
     return NAMED_KEYSYMS[lower]!;
   }
-  if (name.length === 1) {
-    const code = name.charCodeAt(0);
+  const chars = [...trimmed];
+  if (chars.length === 1) {
+    const ch = chars[0]!;
+    const code = ch.codePointAt(0);
+    if (code === undefined) {
+      throw new Error("Empty character");
+    }
+    if (isRejectedControlCodePoint(code)) {
+      throw new Error(`Unsupported control character: 0x${code.toString(16)}`);
+    }
     if (code >= 0x20 && code <= 0x7e) {
       return code;
     }
@@ -67,6 +83,9 @@ export function charToKeysym(ch: string): number {
   if (code === undefined) {
     throw new Error("Empty character");
   }
+  if (isRejectedControlCodePoint(code)) {
+    throw new Error(`Unsupported control character: 0x${code.toString(16)}`);
+  }
   if (code >= 0x20 && code <= 0x7e) {
     return code;
   }
@@ -80,6 +99,9 @@ export function parseShortcut(shortcut: string): number[] {
     .filter(Boolean);
   if (parts.length === 0) {
     throw new Error(`Invalid shortcut: "${shortcut}"`);
+  }
+  if (parts.length > MAX_SHORTCUT_KEYS) {
+    throw new Error(`Shortcut may contain at most ${MAX_SHORTCUT_KEYS} keys.`);
   }
   return parts.map(keyNameToKeysym);
 }

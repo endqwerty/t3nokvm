@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createServer } from "node:net";
 import type { TargetConfig } from "../config/schema.js";
+import { buildSanitizedChildEnv } from "../security/secrets.js";
 
 export interface ExecResult {
   stdout: string;
@@ -8,7 +9,29 @@ export interface ExecResult {
   exitCode: number;
 }
 
+function validateSshIdentityValue(value: string, field: string): void {
+  if (typeof value !== "string" || value.length === 0) {
+    throw new Error(`Invalid SSH ${field}: must be a non-empty string.`);
+  }
+  if (value.startsWith("-")) {
+    throw new Error(`Invalid SSH ${field} ${JSON.stringify(value)}: must not start with "-".`);
+  }
+  if (/[\s\0-\x1f\x7f]/.test(value)) {
+    throw new Error(
+      `Invalid SSH ${field} ${JSON.stringify(value)}: whitespace and control characters are not allowed.`,
+    );
+  }
+  if (value.includes("@")) {
+    throw new Error(`Invalid SSH ${field} ${JSON.stringify(value)}: "@" is not allowed.`);
+  }
+}
+
 export function buildSshBaseArgs(target: TargetConfig): string[] {
+  validateSshIdentityValue(target.host, "host");
+  if (target.sshUser !== undefined && target.sshUser !== null) {
+    validateSshIdentityValue(target.sshUser, "user");
+  }
+
   const strictMode = target.sshHostKeyStrict === false ? "accept-new" : "yes";
   const args = [
     "-o",
@@ -28,7 +51,7 @@ export function buildSshBaseArgs(target: TargetConfig): string[] {
     args.push("-i", target.sshIdentityFile);
   }
   const dest = target.sshUser ? `${target.sshUser}@${target.host}` : target.host;
-  args.push(dest);
+  args.push("--", dest);
   return args;
 }
 
@@ -41,6 +64,7 @@ export function runCommand(
     const child = spawn(cmd, args, {
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
+      env: buildSanitizedChildEnv(),
     });
     let stdout = "";
     let stderr = "";
@@ -57,6 +81,7 @@ export function runCommand(
           }, options.timeoutMs)
         : null;
 
+    child.stdin.on("error", () => {});
     child.stdout.on("data", (d: Buffer) => {
       stdout += d.toString("utf8");
     });
@@ -123,22 +148,42 @@ export async function openSshTunnel(
   remotePort: number,
   timeoutMs = 10000,
 ): Promise<ManagedSshTunnel> {
+  validateSshIdentityValue(remoteHost, "remote RFB host");
+  if (!Number.isInteger(remotePort) || remotePort < 1 || remotePort > 65535) {
+    throw new Error(`Invalid remote RFB port: ${String(remotePort)}`);
+  }
+
   const localPort = await findFreeLocalPort();
   const baseArgs = buildSshBaseArgs(target);
-  const dest = baseArgs.pop()!;
+  const dest = baseArgs[baseArgs.length - 1]!;
+  const sshOptions = baseArgs.slice(0, -2);
   const args = [
-    ...baseArgs,
+    ...sshOptions,
     "-N",
     "-o",
     "ExitOnForwardFailure=yes",
     "-L",
     `127.0.0.1:${localPort}:${remoteHost}:${remotePort}`,
+    "--",
     dest,
   ];
 
   const child: ChildProcess = spawn("ssh", args, {
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
+    env: buildSanitizedChildEnv(),
+  });
+
+  let rejectSpawnError: ((err: Error) => void) | null = null;
+  const spawnError = new Promise<never>((_, reject) => {
+    rejectSpawnError = reject;
+  });
+  child.on("error", (err) => {
+    if (rejectSpawnError) {
+      const reject = rejectSpawnError;
+      rejectSpawnError = null;
+      reject(err);
+    }
   });
 
   let stderrBuf = "";
@@ -146,15 +191,43 @@ export async function openSshTunnel(
     stderrBuf += d.toString("utf8");
   });
 
-  await waitForLocalPort(localPort, child, timeoutMs, () => stderrBuf);
+  try {
+    await Promise.race([
+      waitForLocalPort(localPort, child, timeoutMs, () => stderrBuf),
+      spawnError,
+    ]);
+  } catch (err) {
+    if (child.exitCode === null && !child.killed) {
+      try {
+        child.kill();
+      } catch {
+        // Child failed to spawn or already exited.
+      }
+    }
+    throw err;
+  }
 
   return {
     localHost: "127.0.0.1",
     localPort,
     close: () => {
-      if (!child.killed) {
-        child.kill();
+      if (child.exitCode !== null || child.killed) return;
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        return;
       }
+      const forceKill = setTimeout(() => {
+        if (child.exitCode === null) {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // Child already exited.
+          }
+        }
+      }, 1000);
+      forceKill.unref?.();
+      child.once("exit", () => clearTimeout(forceKill));
     },
   };
 }

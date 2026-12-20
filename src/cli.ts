@@ -6,8 +6,10 @@ import {
   chmodSync,
   constants as fsConstants,
   existsSync,
+  lstatSync,
   mkdirSync,
   realpathSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -25,6 +27,7 @@ import {
   getConfigPath,
   getKillSwitchPath,
   getLeasesPath,
+  getOwnerAuthTokenPath,
   getOwnerKeyPath,
   getOwnerPublicKeyPath,
   getSystemKillSwitchPath,
@@ -32,25 +35,37 @@ import {
   resolveTarget,
   saveConfig,
 } from "./config/store.js";
-import { captureScreenshot } from "./macos/backends.js";
+import {
+  captureScreenshot,
+  manageVirtualDisplay,
+  performBrokeredUnlock,
+  performClick,
+  performKeyShortcut,
+  performTypeText,
+} from "./macos/backends.js";
 import { getFileVaultStatus, unlockPrebootFileVaultOverSsh } from "./macos/filevault.js";
 import { inspectMacHealth, recoverMacServices } from "./macos/health.js";
-import { getKeychainStatus } from "./macos/keychain.js";
+import { getKeychainStatus, hardenHeadlessKeychain, unlockKeychain } from "./macos/keychain.js";
 import { inspectMacPowerCapabilities } from "./macos/power.js";
+import { detectProtectedPrompts } from "./macos/prompts.js";
 import { startStdioMcpServer } from "./mcp/server.js";
 import { sendWakeOnLan } from "./power/wol.js";
+import { AuditLogger } from "./security/audit.js";
 import {
   ALL_CAPABILITIES,
   MAX_LEASE_MINUTES,
   PolicyEngine,
   parseScopedCapabilities,
   readOwnerSigningKey,
+  type Capability,
 } from "./security/policy.js";
 import { inspectTargetSecretWarnings } from "./security/secrets.js";
 import { TargetExecutor } from "./transport/target.js";
 import { startWebUiServer } from "./ui/server.js";
 import { runMacVerificationSuite } from "./verify/runner.js";
 import { VERIFICATION_SCENARIOS } from "./verify/scenarios.js";
+
+const OWNER_AUTH_HELPER_PATH = "/usr/local/bin/t3nokvm-macos";
 
 export interface CliRuntimeIo {
   stdinIsTTY?: boolean;
@@ -97,10 +112,15 @@ function isExecutableFile(filePath: string): boolean {
   }
 }
 
-function verifyOwnerAuthToken(token: string | undefined, ownerKeyFile: string | undefined): boolean {
-  if (!token || !ownerKeyFile) return false;
-  const expected = readOwnerSigningKey(ownerKeyFile);
+function isPemAuthMaterial(raw: string): boolean {
+  return /-----BEGIN [A-Z0-9 ]*(PRIVATE|PUBLIC) KEY-----/.test(raw);
+}
+
+function verifyOwnerAuthToken(token: string | undefined, ownerAuthTokenFile: string | undefined): boolean {
+  if (!token || !ownerAuthTokenFile) return false;
+  const expected = readOwnerSigningKey(ownerAuthTokenFile);
   if (!expected) return false;
+  if (isPemAuthMaterial(expected)) return false;
   const a = Buffer.from(token.trim(), "utf8");
   const b = Buffer.from(expected, "utf8");
   if (a.length !== b.length) return false;
@@ -109,9 +129,13 @@ function verifyOwnerAuthToken(token: string | undefined, ownerKeyFile: string | 
 
 function defaultRunBiometricAuth(helperPath: string, reason: string): boolean {
   try {
+    const childEnv = { ...process.env };
+    delete childEnv["T3NOKVM_OWNER_AUTH_TOKEN"];
+    delete childEnv["T3NOKVM_OWNER_AUTH_TOKEN_FILE"];
     const out = execFileSync(helperPath, ["authorize-owner", "--reason", reason], {
       encoding: "utf8",
       stdio: ["inherit", "pipe", "pipe"],
+      env: childEnv,
     });
     const parsed = JSON.parse(out.trim()) as { authorized?: boolean };
     return parsed.authorized === true;
@@ -125,32 +149,78 @@ export function verifyOwnerCliAuthorization(opts: {
   stdinIsTTY: boolean;
   stdoutIsTTY: boolean;
   env: NodeJS.ProcessEnv;
-  ownerKeyFile?: string;
+  ownerAuthTokenFile?: string;
   platform: NodeJS.Platform;
-  macosHelperPath: string;
-  skipBiometric: boolean;
+  macosHelperPath?: string;
   reason: string;
   runBiometricAuth?: (helperPath: string, reason: string) => boolean;
 }): void {
   const interactiveTty = opts.stdinIsTTY && opts.stdoutIsTTY;
-  const tokenValid = verifyOwnerAuthToken(opts.env["T3NOKVM_OWNER_AUTH_TOKEN"], opts.ownerKeyFile);
+  const tokenValid = verifyOwnerAuthToken(
+    opts.env["T3NOKVM_OWNER_AUTH_TOKEN"],
+    opts.ownerAuthTokenFile,
+  );
 
   if (!interactiveTty && !tokenValid) {
     throw new Error(
       `Refusing non-interactive \`t3nokvm ${opts.action}\`: owner commands require an interactive TTY ` +
-        `(or a valid T3NOKVM_OWNER_AUTH_TOKEN matching the configured owner signing key).`,
+        `(or a valid T3NOKVM_OWNER_AUTH_TOKEN matching the dedicated owner auth token file).`,
     );
   }
 
-  if (opts.platform === "darwin" && !opts.skipBiometric && isExecutableFile(opts.macosHelperPath)) {
+  if (opts.platform === "darwin") {
+    const helperPath = opts.macosHelperPath ?? OWNER_AUTH_HELPER_PATH;
     const runner = opts.runBiometricAuth ?? defaultRunBiometricAuth;
-    const ok = runner(opts.macosHelperPath, opts.reason);
-    if (!ok) {
+    if (!opts.runBiometricAuth && !isExecutableFile(helperPath)) {
       throw new Error(
-        `macOS owner authentication (${opts.macosHelperPath} authorize-owner) denied or failed for \`t3nokvm ${opts.action}\`. ` +
-          `Pass --skip-biometric only in explicit headless/test setups.`,
+        `macOS owner authentication helper is missing or not executable at ${helperPath} (fail-closed).`,
       );
     }
+    const ok = runner(helperPath, opts.reason);
+    if (!ok) {
+      throw new Error(
+        `macOS owner authentication (${helperPath} authorize-owner) denied or failed for \`t3nokvm ${opts.action}\`.`,
+      );
+    }
+  }
+}
+
+function assertNewFilePath(filePath: string): void {
+  try {
+    const stat = lstatSync(filePath);
+    if (stat.isSymbolicLink()) {
+      throw new Error(`Refusing to write owner token: ${filePath} is a symlink.`);
+    }
+    throw new Error(`Refusing to overwrite existing owner token file: ${filePath}.`);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      return;
+    }
+    throw err;
+  }
+}
+
+function tryWriteSystemKillSwitchFile(filePath: string, reason: string): boolean {
+  try {
+    try {
+      const stat = lstatSync(filePath);
+      if (stat.isSymbolicLink() || !stat.isFile()) {
+        return false;
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+        return false;
+      }
+    }
+    mkdirSync(dirname(filePath), { recursive: true });
+    writeFileSync(
+      filePath,
+      JSON.stringify({ killedAt: new Date().toISOString(), reason }) + "\n",
+      { mode: 0o644 },
+    );
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -175,14 +245,25 @@ Usage:
   t3nokvm init [--target <id>] [--host <ip>] [--user <macuser>] [--policy <mode>]
                [--password-file <path> | --password-keychain <service:account> | --password-env <VAR>]
                                              Create or update ~/.config/t3nokvm/config.json
+  t3nokvm status [--target <id>]             Inspect target and policy status (observe capability)
   t3nokvm doctor [--target <id>]             Check macOS RFB, pboard, Keychain, FileVault, DriverKit, and secret safety
-  t3nokvm grant --cap <cap1,cap2> [--target <id>] [--minutes <1..60>] [--reason <text>] [--skip-biometric]
+  t3nokvm grant --cap <cap1,cap2> [--target <id>] [--minutes <1..60>] [--reason <text>]
                                              Grant a scoped, time-boxed owner authorization lease (TTY + Touch ID gated)
   t3nokvm revoke                             Revoke all active owner leases
-  t3nokvm kill [--reason <text>]             Engage instant local kill switch (blocks all agent control)
-  t3nokvm unkill [--skip-biometric]          Disengage local kill switch (TTY + Touch ID gated)
+  t3nokvm kill [--reason <text>]             Engage instant local and system kill switch (blocks all agent control)
+  t3nokvm unkill                             Disengage local kill switch (TTY + Touch ID gated)
   t3nokvm screenshot [--target <id>] [--out <file.png>]
                                              Capture macOS screen over RFB (works at Lock Screen)
+  t3nokvm click --x <n> --y <n> [--target <id>]
+                                             Click on the macOS screen (policy gated)
+  t3nokvm type --text <text> [--target <id>] Type text into the focused UI (policy gated)
+  t3nokvm key --shortcut <chord> [--target <id>]
+                                             Send a key or shortcut (policy gated)
+  t3nokvm unlock [--target <id>]             Unlock macOS Lock Screen with the owner-brokered password (policy gated)
+  t3nokvm keychain [--target <id>] [--status] [--harden]
+                                             Unlock or inspect the macOS login keychain (policy gated)
+  t3nokvm virtual-display [status|start|stop] [--target <id>]
+                                             Manage the persistent virtual display (policy gated)
   t3nokvm recover [--target <id>] [--screensharing] [--restore-state]
                                              Heal hung pboard / Screen Sharing without rebooting
   t3nokvm wol [--target <id>] [--mac <aa:bb:...>]
@@ -210,7 +291,7 @@ export async function runCli(argv: string[], io: CliRuntimeIo = {}): Promise<voi
     return;
   }
 
-  const { flags } = parseFlags(rest);
+  const { positional, flags } = parseFlags(rest);
 
   if (cmd === "mcp") {
     await startStdioMcpServer();
@@ -218,27 +299,42 @@ export async function runCli(argv: string[], io: CliRuntimeIo = {}): Promise<voi
   }
 
   if (cmd === "ui") {
+    if (flags.has("token")) {
+      throw new Error(
+        "The --token flag has been removed: the owner UI token is always randomly generated. Use --token-file <path> to store it with mode 0600.",
+      );
+    }
     const tokenFile = flags.get("token-file");
     if (!tokenFile && !stdoutIsTTY) {
       throw new Error(
         "Refusing to print raw owner token to non-TTY stdout. Run `t3nokvm ui` in an interactive terminal or pass `--token-file <path>` (written with mode 0600).",
       );
     }
+    if (tokenFile) {
+      assertNewFilePath(resolve(tokenFile));
+    }
 
     const ui = await startWebUiServer({
       targetId: flags.get("target"),
       host: flags.get("host") ?? "127.0.0.1",
       port: Number.parseInt(flags.get("port") ?? "4777", 10),
-      ownerToken: flags.get("token"),
       unsafeAllowNonLoopback: flags.get("unsafe-allow-non-loopback") === "true",
     });
 
     if (tokenFile) {
       const resolvedTokenFile = resolve(tokenFile);
       mkdirSync(dirname(resolvedTokenFile), { recursive: true });
-      writeFileSync(resolvedTokenFile, ui.ownerToken + "\n", { mode: 0o600 });
-      if (platform !== "win32") {
-        chmodSync(resolvedTokenFile, 0o600);
+      try {
+        writeFileSync(resolvedTokenFile, ui.ownerToken + "\n", {
+          flag: "wx",
+          mode: 0o600,
+        });
+        if (platform !== "win32") {
+          chmodSync(resolvedTokenFile, 0o600);
+        }
+      } catch (err) {
+        await ui.close();
+        throw err;
       }
       stdout(`t3nokvm Web KVM & Owner Approval Console listening at ${ui.url}`);
       stdout(`Owner token written to ${resolvedTokenFile} (mode 0600).`);
@@ -327,6 +423,7 @@ export async function runCli(argv: string[], io: CliRuntimeIo = {}): Promise<voi
       rfbPort: Number.parseInt(flags.get("rfb-port") ?? "5900", 10),
       rfbTunnelOverSsh: mode === "ssh",
       rfbAllowInsecureAuth,
+      rfbAllowPlaintextLan: false,
       rfbUsername: user,
       loginPasswordRef,
       keychainPath: "~/Library/Keychains/login.keychain-db",
@@ -353,7 +450,7 @@ export async function runCli(argv: string[], io: CliRuntimeIo = {}): Promise<voi
       );
     } else if (loginPasswordRef.source === "file") {
       stdout(
-        `Secret ref: file:${loginPasswordRef.path} (create with chmod 0600 so only your owner account can read it)`,
+        `Secret ref: file:${loginPasswordRef.path} (write with mode 0600 using hidden stdin: IFS= read -r -s -p 'Mac password: ' pw; echo "$pw" > ${JSON.stringify(loginPasswordRef.path)}; unset pw; chmod 0600 ${JSON.stringify(loginPasswordRef.path)})`,
       );
     } else if (loginPasswordRef.source === "env") {
       stdout(`Secret ref: env:${loginPasswordRef.varName} (not recommended; prefer keychain or 0600 file)`);
@@ -364,6 +461,7 @@ export async function runCli(argv: string[], io: CliRuntimeIo = {}): Promise<voi
   const config = loadConfig();
   const ownerKeyFile = getOwnerKeyPath(config);
   const ownerPublicKeyFile = getOwnerPublicKeyPath(config);
+  const ownerAuthTokenFile = getOwnerAuthTokenPath(config);
   const systemKillSwitchFile = getSystemKillSwitchPath(config);
   const policy = new PolicyEngine(
     config.policyMode,
@@ -371,41 +469,110 @@ export async function runCli(argv: string[], io: CliRuntimeIo = {}): Promise<voi
     getLeasesPath(config),
     { systemKillSwitchFile, ownerKeyFile, ownerPublicKeyFile },
   );
+  const audit = new AuditLogger(getAuditLogPath(config));
 
   if (cmd === "kill") {
-    policy.engageKillSwitch(flags.get("reason") ?? "Owner invoked `t3nokvm kill`");
-    policy.revokeAllLeases();
-    stdout(`Kill switch ENGAGED at ${getKillSwitchPath(config)}. All agent control blocked.`);
+    const reason = flags.get("reason") ?? "Owner invoked `t3nokvm kill`";
+    policy.engageKillSwitch(reason);
+    const systemEngaged =
+      systemKillSwitchFile !== undefined &&
+      tryWriteSystemKillSwitchFile(systemKillSwitchFile, reason);
+    try {
+      policy.revokeAllLeases();
+    } catch {
+      // The kill switch blocks every capability even if lease revocation cannot write.
+    }
+    audit.record({
+      actor: "owner-cli",
+      target: config.defaultTarget,
+      action: "kill",
+      capability: "policy-control",
+      decision: "allow",
+      reason,
+      metadata: {
+        localKillSwitchFile: getKillSwitchPath(config),
+        systemKillSwitchFile: systemKillSwitchFile ?? null,
+        systemEngaged,
+      },
+    });
+    stdout(
+      `Kill switch ENGAGED at ${getKillSwitchPath(config)}` +
+        (systemEngaged && systemKillSwitchFile
+          ? ` and system kill switch ${systemKillSwitchFile}`
+          : "") +
+        ". All agent control blocked.",
+    );
     return;
   }
 
   if (cmd === "unkill") {
-    const defaultTarget = config.targets[config.defaultTarget];
-    verifyOwnerCliAuthorization({
-      action: "unkill",
-      stdinIsTTY,
-      stdoutIsTTY,
-      env,
-      ownerKeyFile,
-      platform,
-      macosHelperPath: defaultTarget?.macosHelperPath ?? "/usr/local/bin/t3nokvm-macos",
-      skipBiometric: flags.get("skip-biometric") === "true",
-      reason: "Disengage t3nokvm kill switch",
-      runBiometricAuth: io.runBiometricAuth,
-    });
-    policy.disengageKillSwitch();
-    if (policy.isSystemKilled()) {
-      stderr(
-        `Local kill switch removed, but root-owned system kill switch is still active at ${systemKillSwitchFile}. Remove it as root/owner to resume.`,
-      );
-    } else {
-      stdout(`Kill switch disengaged (${getKillSwitchPath(config)} removed).`);
+    try {
+      verifyOwnerCliAuthorization({
+        action: "unkill",
+        stdinIsTTY,
+        stdoutIsTTY,
+        env,
+        ownerAuthTokenFile,
+        platform,
+        macosHelperPath: OWNER_AUTH_HELPER_PATH,
+        reason: "Disengage t3nokvm kill switch",
+        runBiometricAuth: io.runBiometricAuth,
+      });
+    } catch (err) {
+      audit.record({
+        actor: "owner-cli",
+        target: config.defaultTarget,
+        action: "unkill",
+        capability: "policy-control",
+        decision: "deny",
+        reason: err instanceof Error ? err.message : String(err),
+      });
+      throw err;
     }
+    policy.disengageKillSwitch();
+    if (systemKillSwitchFile) {
+      try {
+        unlinkSync(systemKillSwitchFile);
+      } catch {
+        // Not writable or already absent; the check below decides success.
+      }
+    }
+    if (policy.isSystemKilled()) {
+      const message = `System kill switch is still active at ${systemKillSwitchFile}. Remove it as root/owner to resume.`;
+      audit.record({
+        actor: "owner-cli",
+        target: config.defaultTarget,
+        action: "unkill",
+        capability: "policy-control",
+        decision: "error",
+        reason: message,
+      });
+      throw new Error(message);
+    }
+    audit.record({
+      actor: "owner-cli",
+      target: config.defaultTarget,
+      action: "unkill",
+      capability: "policy-control",
+      decision: "allow",
+      reason: "Kill switch disengaged",
+    });
+    stdout(`Kill switch disengaged (${getKillSwitchPath(config)} removed).`);
     return;
   }
 
   if (cmd === "grant") {
-    const targetId = flags.get("target") ?? config.defaultTarget;
+    const targetId = (flags.get("target") ?? config.defaultTarget).trim();
+    if (!targetId || targetId === "*") {
+      throw new Error(
+        `Invalid --target "${flags.get("target") ?? config.defaultTarget}". Wildcard "*" and empty targets are forbidden; specify a configured target.`,
+      );
+    }
+    const targetCfg = config.targets[targetId];
+    if (!targetCfg) {
+      const known = Object.keys(config.targets).join(", ") || "(none)";
+      throw new Error(`Unknown target "${targetId}". Configured targets: ${known}`);
+    }
     const capArg = flags.get("cap");
     if (!capArg) {
       throw new Error(
@@ -414,9 +581,12 @@ export async function runCli(argv: string[], io: CliRuntimeIo = {}): Promise<voi
     }
     const caps = parseScopedCapabilities(capArg);
 
-    const minutes = Number.parseFloat(flags.get("minutes") ?? "15");
-    if (!Number.isFinite(minutes) || minutes <= 0) {
-      throw new Error(`Invalid --minutes value "${flags.get("minutes")}". Must be between 1 and ${MAX_LEASE_MINUTES}.`);
+    const rawMinutes = flags.get("minutes") ?? "15";
+    const minutes = Number(rawMinutes);
+    if (!Number.isFinite(minutes) || !Number.isInteger(minutes) || minutes <= 0) {
+      throw new Error(
+        `Invalid --minutes value "${rawMinutes}". Must be an integer between 1 and ${MAX_LEASE_MINUTES}.`,
+      );
     }
     if (minutes > MAX_LEASE_MINUTES) {
       throw new Error(
@@ -424,19 +594,29 @@ export async function runCli(argv: string[], io: CliRuntimeIo = {}): Promise<voi
       );
     }
 
-    const targetCfg = config.targets[targetId];
-    verifyOwnerCliAuthorization({
-      action: "grant",
-      stdinIsTTY,
-      stdoutIsTTY,
-      env,
-      ownerKeyFile,
-      platform,
-      macosHelperPath: targetCfg?.macosHelperPath ?? "/usr/local/bin/t3nokvm-macos",
-      skipBiometric: flags.get("skip-biometric") === "true",
-      reason: `Grant t3nokvm lease [${caps.join(", ")}] on ${targetId} for ${minutes}m`,
-      runBiometricAuth: io.runBiometricAuth,
-    });
+    try {
+      verifyOwnerCliAuthorization({
+        action: "grant",
+        stdinIsTTY,
+        stdoutIsTTY,
+        env,
+        ownerAuthTokenFile,
+        platform,
+        macosHelperPath: OWNER_AUTH_HELPER_PATH,
+        reason: `Grant t3nokvm lease [${caps.join(", ")}] on ${targetId} for ${minutes}m`,
+        runBiometricAuth: io.runBiometricAuth,
+      });
+    } catch (err) {
+      audit.record({
+        actor: "owner-cli",
+        target: targetId,
+        action: "grant",
+        capability: caps.join(","),
+        decision: "deny",
+        reason: err instanceof Error ? err.message : String(err),
+      });
+      throw err;
+    }
 
     const lease = policy.grantLease({
       capabilities: caps,
@@ -444,12 +624,29 @@ export async function runCli(argv: string[], io: CliRuntimeIo = {}): Promise<voi
       durationSeconds: Math.max(30, Math.round(minutes * 60)),
       reason: flags.get("reason") ?? "Owner CLI grant",
     });
+    audit.record({
+      actor: "owner-cli",
+      target: targetId,
+      action: "grant",
+      capability: caps.join(","),
+      decision: "allow",
+      reason: lease.reason,
+      metadata: { leaseId: lease.id, expiresAt: lease.expiresAt },
+    });
     stdout(JSON.stringify(lease, null, 2));
     return;
   }
 
   if (cmd === "revoke") {
     policy.revokeAllLeases();
+    audit.record({
+      actor: "owner-cli",
+      target: config.defaultTarget,
+      action: "revoke",
+      capability: "policy-control",
+      decision: "allow",
+      reason: "All active owner capability leases revoked",
+    });
     stdout("All active owner capability leases revoked.");
     return;
   }
@@ -457,7 +654,87 @@ export async function runCli(argv: string[], io: CliRuntimeIo = {}): Promise<voi
   const target = resolveTarget(config, flags.get("target"));
   const exec = new TargetExecutor(target);
 
-  if (cmd === "doctor") {
+  const enforcePolicy = (
+    capability: Capability,
+    action: string,
+    metadata?: Record<string, unknown>,
+  ): void => {
+    const decision = policy.evaluate(capability, target.id);
+    if (!decision.allowed) {
+      audit.record({
+        actor: "t3nokvm-cli",
+        target: target.id,
+        action,
+        capability,
+        decision: "deny",
+        reason: decision.reason,
+        metadata,
+      });
+      throw new Error(`Policy denied "${action}": ${decision.reason}`);
+    }
+    audit.record({
+      actor: "t3nokvm-cli",
+      target: target.id,
+      action,
+      capability,
+      decision: "allow",
+      reason: decision.reason,
+      metadata,
+    });
+  };
+
+  const enforceInputPolicy = async (
+    action: string,
+    metadata?: Record<string, unknown>,
+  ): Promise<{ protectedActive: boolean }> => {
+    if (policy.isKilled() || config.policyMode === "observe") {
+      const early = policy.evaluate("input", target.id);
+      audit.record({
+        actor: "t3nokvm-cli",
+        target: target.id,
+        action,
+        capability: "input",
+        decision: "deny",
+        reason: early.reason,
+        metadata,
+      });
+      throw new Error(`Policy denied "${action}": ${early.reason}`);
+    }
+    const promptCheck = await detectProtectedPrompts(exec);
+    const capability: Capability = promptCheck.protectedActive ? "protected-prompt" : "input";
+    const fullMetadata = {
+      ...metadata,
+      protectedContext: promptCheck.protectedActive,
+      promptInspectionAvailable: promptCheck.available,
+      promptFailClosed: promptCheck.failClosed,
+    };
+    const decision = policy.evaluate(capability, target.id);
+    if (!decision.allowed) {
+      audit.record({
+        actor: "t3nokvm-cli",
+        target: target.id,
+        action,
+        capability,
+        decision: "deny",
+        reason: `${decision.reason} [${promptCheck.reason}]`,
+        metadata: fullMetadata,
+      });
+      throw new Error(`Policy denied "${action}": ${decision.reason}`);
+    }
+    audit.record({
+      actor: "t3nokvm-cli",
+      target: target.id,
+      action,
+      capability,
+      decision: "allow",
+      reason: `${decision.reason} [${promptCheck.reason}]`,
+      metadata: fullMetadata,
+    });
+    return { protectedActive: promptCheck.protectedActive };
+  };
+
+  if (cmd === "doctor" || cmd === "status") {
+    enforcePolicy("observe", cmd);
     const [health, kc, fv] = await Promise.all([
       inspectMacHealth(exec),
       getKeychainStatus(exec).catch((e) => ({ error: String(e) })),
@@ -482,6 +759,7 @@ export async function runCli(argv: string[], io: CliRuntimeIo = {}): Promise<voi
           leasesPath: getLeasesPath(config),
           systemKillSwitchPath: systemKillSwitchFile ?? null,
           ownerKeyConfigured: Boolean(ownerKeyFile),
+          ownerAuthTokenConfigured: Boolean(ownerAuthTokenFile),
           leasesIntegrity: policy.verifyLeasesIntegrity(),
           policyMode: config.policyMode,
           killSwitchActive: policy.isKilled(),
@@ -500,6 +778,7 @@ export async function runCli(argv: string[], io: CliRuntimeIo = {}): Promise<voi
   }
 
   if (cmd === "screenshot") {
+    enforcePolicy("observe", "screenshot");
     const cap = await captureScreenshot(exec, flags.get("sck") === "true");
     const outPath = flags.get("out") ?? `./t3nokvm-${target.id}.png`;
     writeFileSync(outPath, Buffer.from(cap.pngBase64, "base64"));
@@ -509,7 +788,108 @@ export async function runCli(argv: string[], io: CliRuntimeIo = {}): Promise<voi
     return;
   }
 
+  if (cmd === "click") {
+    const x = Number(flags.get("x"));
+    const y = Number(flags.get("y"));
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      throw new Error("Invalid or missing --x/--y coordinates for click.");
+    }
+    const { protectedActive } = await enforceInputPolicy("click", { x, y });
+    const res = await performClick(exec, {
+      x,
+      y,
+      button: flags.get("button") === "right" ? "right" : flags.get("button") === "middle" ? "middle" : "left",
+      clickCount: Number.parseInt(flags.get("count") ?? "1", 10),
+      isProtectedContext: protectedActive,
+    });
+    stdout(JSON.stringify(res, null, 2));
+    return;
+  }
+
+  if (cmd === "type") {
+    const text = flags.get("text") ?? (positional.length > 0 ? positional.join(" ") : undefined);
+    if (text === undefined) {
+      throw new Error("Missing --text value for type.");
+    }
+    const pressEnter = flags.get("press-enter") === "true" || flags.get("enter") === "true";
+    const { protectedActive } = await enforceInputPolicy("type", { length: text.length, pressEnter });
+    const res = await performTypeText(exec, {
+      text,
+      pressEnter,
+      isProtectedContext: protectedActive,
+    });
+    stdout(JSON.stringify(res, null, 2));
+    return;
+  }
+
+  if (cmd === "key") {
+    const shortcut = flags.get("shortcut") ?? positional[0];
+    if (!shortcut) {
+      throw new Error("Missing --shortcut value for key.");
+    }
+    const { protectedActive } = await enforceInputPolicy("key", { shortcut });
+    const res = await performKeyShortcut(exec, {
+      shortcut,
+      isProtectedContext: protectedActive,
+    });
+    stdout(JSON.stringify(res, null, 2));
+    return;
+  }
+
+  if (cmd === "unlock") {
+    enforcePolicy("unlock-session", "unlock");
+    const res = await performBrokeredUnlock(exec, {
+      wakeDisplay: flags.get("wake") === "true",
+    });
+    stdout(JSON.stringify(res, null, 2));
+    return;
+  }
+
+  if (cmd === "keychain") {
+    const statusOnly = flags.get("status") === "true" || positional[0] === "status";
+    if (statusOnly) {
+      enforcePolicy("observe", "keychain_status");
+      const status = await getKeychainStatus(exec);
+      stdout(JSON.stringify(status, null, 2));
+      return;
+    }
+    enforcePolicy("keychain", "keychain_unlock");
+    const unlocked = await unlockKeychain(exec);
+    const hardened = flags.get("harden") === "true"
+      ? await hardenHeadlessKeychain(exec, {
+          configurePartitionList: flags.get("partition-list") === "true",
+        })
+      : null;
+    stdout(JSON.stringify({ unlocked, hardened }, null, 2));
+    return;
+  }
+
+  if (cmd === "virtual-display") {
+    const actionRaw =
+      positional[0] ??
+      flags.get("action") ??
+      (flags.get("stop") === "true" ? "stop" : flags.get("status") === "true" ? "status" : "start");
+    if (actionRaw !== "status" && actionRaw !== "start" && actionRaw !== "stop") {
+      throw new Error(`Invalid virtual-display action "${actionRaw}". Use status, start, or stop.`);
+    }
+    const action = actionRaw;
+    enforcePolicy(action === "status" ? "observe" : "virtual-display", `virtual-display_${action}`, {
+      action,
+    });
+    const res = await manageVirtualDisplay(exec, action, {
+      width: flags.has("width") ? Number(flags.get("width")) : undefined,
+      height: flags.has("height") ? Number(flags.get("height")) : undefined,
+      hiDpi: flags.get("hidpi") === "true",
+    });
+    stdout(JSON.stringify(res, null, 2));
+    return;
+  }
+
   if (cmd === "recover") {
+    enforcePolicy("service-recovery", "recover", {
+      restartScreenSharing: flags.get("screensharing") === "true",
+      disableRestoreMachineState: flags.get("restore-state") === "true",
+    });
     const res = await recoverMacServices(exec, {
       restartPboard: true,
       restartScreenSharing: flags.get("screensharing") === "true",
@@ -527,6 +907,10 @@ export async function runCli(argv: string[], io: CliRuntimeIo = {}): Promise<voi
     if (!mac) {
       throw new Error(`No MAC address provided (--mac) or configured on target "${target.id}".`);
     }
+    enforcePolicy("service-recovery", "wol", {
+      macAddress: mac,
+      broadcastAddress: flags.get("broadcast") ?? target.wolBroadcastAddress,
+    });
     const res = await sendWakeOnLan({
       macAddress: mac,
       broadcastAddress: flags.get("broadcast") ?? target.wolBroadcastAddress,
@@ -536,12 +920,14 @@ export async function runCli(argv: string[], io: CliRuntimeIo = {}): Promise<voi
   }
 
   if (cmd === "power") {
+    enforcePolicy("observe", "power");
     const res = await inspectMacPowerCapabilities(exec);
     stdout(JSON.stringify(res, null, 2));
     return;
   }
 
-  if (cmd === "unlock-filevault") {
+  if (cmd === "unlock-filevault" || cmd === "filevault") {
+    enforcePolicy("filevault", cmd);
     const res = await unlockPrebootFileVaultOverSsh(target);
     stdout(JSON.stringify(res, null, 2));
     if (res.state === "failed" || res.state === "unreachable") {
@@ -555,6 +941,10 @@ export async function runCli(argv: string[], io: CliRuntimeIo = {}): Promise<voi
     const scenarioIds = flags.has("scenarios")
       ? flags.get("scenarios")!.split(",").map((s) => s.trim())
       : undefined;
+    enforcePolicy("protected-prompt", "verify", {
+      includeDestructive: flags.get("include-destructive") === "true",
+      scenarioIds,
+    });
     const { report, jsonPath, markdownPath } = await runMacVerificationSuite(exec, {
       outputDir: outDir,
       includeDestructive: flags.get("include-destructive") === "true",

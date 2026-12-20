@@ -12,11 +12,14 @@ describe("OwnerSessionAuth", () => {
     expect(auth.verifyToken(undefined)).toBe(false);
   });
 
-  it("sets HttpOnly SameSite=Strict cookie header", () => {
-    const auth = new OwnerSessionAuth("t3nokvm_owner_testtoken");
+  it("sets HttpOnly SameSite=Strict cookie header and enforces minimum token length", () => {
+    expect(() => new OwnerSessionAuth("short_token")).toThrow(/at least 32 characters/i);
+    const token = "t3nokvm_owner_testtoken_0123456789abcdef";
+    const auth = new OwnerSessionAuth(token);
     const cookie = auth.makeCookieHeader();
-    expect(cookie).toContain("t3nokvm_owner=t3nokvm_owner_testtoken");
+    expect(cookie).toContain(`t3nokvm_owner=${token}`);
     expect(cookie).toContain("HttpOnly");
     expect(cookie).toContain("SameSite=Strict");
+    expect(auth.makeCookieHeader({ secure: true })).toContain("Secure");
   });
 });
