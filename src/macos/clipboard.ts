@@ -11,12 +11,16 @@ export async function pullMacClipboard(
   exec: TargetExecutor,
   maxBytes = MAX_CLIPBOARD_BYTES,
 ): Promise<{ ok: boolean; text: string; truncated: boolean }> {
+  if (!Number.isInteger(maxBytes) || maxBytes <= 0) {
+    throw new Error("Clipboard maxBytes must be a positive integer.");
+  }
+  const limit = Math.min(maxBytes, MAX_CLIPBOARD_BYTES);
   const py = [
     "import subprocess, sys",
     "try:",
-    "    r = subprocess.run(['pbpaste'], timeout=2, capture_output=True)",
+    `    r = subprocess.run(['/bin/sh', '-c', 'pbpaste | head -c ${limit}'], timeout=2, capture_output=True)`,
     "    if r.returncode != 0: sys.exit(r.returncode)",
-    `    data = r.stdout[:${Math.min(maxBytes, MAX_CLIPBOARD_BYTES)}]`,
+    `    data = r.stdout[:${limit}]`,
     "    sys.stdout.buffer.write(data)",
     "except subprocess.TimeoutExpired:",
     "    sys.stderr.write('pboard timed out after 2s (pasteboard service may be hung)')",
@@ -27,7 +31,7 @@ export async function pullMacClipboard(
   if (res.exitCode !== 0) {
     throw new Error(`Clipboard pull failed: ${res.stderr.trim() || `exit ${res.exitCode}`}`);
   }
-  const truncated = Buffer.byteLength(res.stdout, "utf8") >= Math.min(maxBytes, MAX_CLIPBOARD_BYTES);
+  const truncated = Buffer.byteLength(res.stdout, "utf8") >= limit;
   return { ok: true, text: res.stdout, truncated };
 }
 

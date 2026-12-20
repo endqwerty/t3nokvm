@@ -9,11 +9,17 @@ export interface KeychainStatus {
   rawSettings: string;
 }
 
+function keychainPathExpr(kc: string): string {
+  return kc.startsWith("~/")
+    ? `"$HOME/"${shellQuote(kc.slice(2))}`
+    : shellQuote(kc);
+}
+
 export async function getKeychainStatus(exec: TargetExecutor): Promise<KeychainStatus> {
   const kc = exec.target.keychainPath;
   const res = await exec.execShell(
     [
-      `KC=${kc.startsWith("~/") ? `"$HOME/${kc.slice(2)}"` : shellQuote(kc)}`,
+      `KC=${keychainPathExpr(kc)}`,
       'SETTINGS=$(security show-keychain-info "$KC" 2>&1); RC=$?',
       'echo "SETTINGS=$SETTINGS"',
       'if [ "$RC" -eq 0 ]; then echo "UNLOCKED=true"; else echo "UNLOCKED=false"; fi',
@@ -49,6 +55,11 @@ export async function getKeychainStatus(exec: TargetExecutor): Promise<KeychainS
 export async function unlockKeychain(
   exec: TargetExecutor,
 ): Promise<{ unlocked: boolean; message: string }> {
+  if (exec.target.mode === "ssh" && exec.target.sshHostKeyStrict === false) {
+    throw new Error(
+      `Refusing to send keychain credentials over SSH for target "${exec.target.id}" with sshHostKeyStrict=false. Set sshHostKeyStrict: true first.`,
+    );
+  }
   const password = resolveSecret(
     exec.target.loginPasswordRef,
     `macOS login keychain password for ${exec.target.id}`,
@@ -58,7 +69,7 @@ export async function unlockKeychain(
 
   const nativeRes = await exec.execShell(
     `if [ -x ${shellQuote(helperPath)} ]; then ${shellQuote(helperPath)} keychain-unlock --path ${shellQuote(kc)}; else exit 127; fi`,
-    { stdin: password + "\n", timeoutMs: 12000 },
+    { stdin: password + "\n", timeoutMs: 12000, nonLogin: true },
   );
 
   if (nativeRes.exitCode === 127) {
@@ -71,14 +82,34 @@ export async function unlockKeychain(
 
   if (nativeRes.exitCode === 0 && nativeRes.stdout.trim().startsWith("{")) {
     try {
-      const parsed = JSON.parse(nativeRes.stdout.trim()) as {
-        unlocked: boolean;
-        message: string;
-      };
-      return parsed;
+      const parsed = JSON.parse(nativeRes.stdout.trim()) as unknown;
+      if (parsed !== null && typeof parsed === "object") {
+        const record = parsed as Record<string, unknown>;
+        const unlockedValue = record["unlocked"];
+        const messageValue = record["message"];
+        const statusValue = record["statusCode"];
+        if (
+          typeof unlockedValue === "boolean" &&
+          typeof messageValue === "string" &&
+          (statusValue === undefined || typeof statusValue === "number")
+        ) {
+          const statusOk = statusValue === undefined || statusValue === 0;
+          if (unlockedValue && !statusOk) {
+            return {
+              unlocked: false,
+              message: `Native keychain-unlock reported failure (status ${String(statusValue)}): ${messageValue}`,
+            };
+          }
+          return { unlocked: unlockedValue && statusOk, message: messageValue };
+        }
+      }
     } catch {
-      return { unlocked: true, message: `Keychain ${kc} unlocked via native Swift helper.` };
+      // Fall through to fail-closed malformed response handling.
     }
+    return {
+      unlocked: false,
+      message: `Native keychain-unlock returned malformed JSON output on target "${exec.target.id}".`,
+    };
   }
 
   return {
@@ -93,14 +124,14 @@ export async function unlockKeychain(
  */
 export async function hardenHeadlessKeychain(
   exec: TargetExecutor,
-  options: { configurePartitionList?: boolean } = {},
+  _options?: unknown,
 ): Promise<{ ok: boolean; actions: string[]; details: string }> {
   const kc = exec.target.keychainPath;
   const actions: string[] = [];
 
   // Passing no -u/-l/-t flags disables both lock-on-sleep and inactivity auto-lock
   const resSettings = await exec.execShell(
-    `KC=${kc.startsWith("~/") ? `"$HOME/${kc.slice(2)}"` : shellQuote(kc)}; /usr/bin/security set-keychain-settings "$KC"`,
+    `KC=${keychainPathExpr(kc)}; /usr/bin/security set-keychain-settings "$KC"`,
     { timeoutMs: 10000 },
   );
 
@@ -112,12 +143,6 @@ export async function hardenHeadlessKeychain(
     };
   }
   actions.push("Disabled keychain auto-lock timeout and lock-on-sleep");
-
-  if (options.configurePartitionList) {
-    actions.push(
-      `Skipped automated set-key-partition-list to avoid passing keychain password in argv (-k). Run interactively on the Mac: security set-key-partition-list -S apple-tool:,apple:,codesign: -s ${kc}`,
-    );
-  }
 
   return {
     ok: true,

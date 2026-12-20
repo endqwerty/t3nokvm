@@ -1,6 +1,129 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readSync,
+  statSync,
+} from "node:fs";
 import type { SecretRef, TargetConfig } from "../config/schema.js";
+
+const MAX_SECRET_FILE_BYTES = 65536;
+const SECRET_LOOKUP_TIMEOUT_MS = 10_000;
+const SECRET_LOOKUP_MAX_BUFFER = 65536;
+const SECRET_ENV_NAME_PATTERN = /(PASSWORD|PASSWD|TOKEN|SECRET|KEY|AUTH|CREDENTIAL)/i;
+
+function quoteShellPath(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+export function buildSanitizedChildEnv(extraStrip: string[] = []): NodeJS.ProcessEnv {
+  const explicitStrip = new Set(extraStrip);
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value === undefined) continue;
+    if (explicitStrip.has(key)) continue;
+    if (/^T3NOKVM_/i.test(key) && SECRET_ENV_NAME_PATTERN.test(key)) continue;
+    env[key] = value;
+  }
+  return env;
+}
+
+function formatFsError(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function readSecretFile(path: string, label: string): string {
+  const isWindows = process.platform === "win32";
+  if (isWindows) {
+    let linkStat;
+    try {
+      linkStat = lstatSync(path);
+    } catch (err) {
+      throw new Error(
+        `Unable to read secret file ${quoteShellPath(path)} for ${label}: ${formatFsError(err)}`,
+      );
+    }
+    if (linkStat.isSymbolicLink()) {
+      throw new Error(
+        `Refusing to read secret file ${quoteShellPath(path)} for ${label}: symbolic links are not allowed.`,
+      );
+    }
+  }
+
+  let fd: number | undefined;
+  try {
+    const flags = isWindows
+      ? constants.O_RDONLY
+      : constants.O_RDONLY | constants.O_NOFOLLOW;
+    try {
+      fd = openSync(path, flags);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "ELOOP") {
+        throw new Error(
+          `Refusing to read secret file ${quoteShellPath(path)} for ${label}: symbolic links are not allowed.`,
+        );
+      }
+      throw new Error(
+        `Unable to open secret file ${quoteShellPath(path)} for ${label}: ${formatFsError(err)}`,
+      );
+    }
+
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) {
+      throw new Error(
+        `Refusing to read secret file ${quoteShellPath(path)} for ${label}: not a regular file.`,
+      );
+    }
+    if (stat.size > MAX_SECRET_FILE_BYTES) {
+      throw new Error(
+        `Secret file ${quoteShellPath(path)} for ${label} exceeds the ${MAX_SECRET_FILE_BYTES} byte limit.`,
+      );
+    }
+    if (!isWindows) {
+      const mode = stat.mode & 0o777;
+      if ((stat.mode & 0o077) !== 0) {
+        throw new Error(
+          `Secret file ${quoteShellPath(path)} for ${label} has overly permissive mode 0${mode.toString(8)}. Run \`chmod 0600 ${quoteShellPath(path)}\`.`,
+        );
+      }
+    }
+
+    const chunks: Buffer[] = [];
+    const buffer = Buffer.alloc(8192);
+    let total = 0;
+    while (true) {
+      const bytesRead = readSync(fd, buffer, 0, buffer.length, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > MAX_SECRET_FILE_BYTES) {
+        throw new Error(
+          `Secret file ${quoteShellPath(path)} for ${label} exceeds the ${MAX_SECRET_FILE_BYTES} byte limit.`,
+        );
+      }
+      chunks.push(Buffer.from(buffer.subarray(0, bytesRead)));
+    }
+
+    const raw = Buffer.concat(chunks, total).toString("utf8");
+    const trimmed = raw.replace(/\r?\n$/, "");
+    if (!trimmed) {
+      throw new Error(`Secret file ${quoteShellPath(path)} for ${label} is empty.`);
+    }
+    return trimmed;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Best-effort close; the read already completed or failed.
+      }
+    }
+  }
+}
 
 /**
  * Resolves owner-configured secrets strictly inside the trusted local process.
@@ -25,12 +148,7 @@ export function resolveSecret(ref: SecretRef | undefined, label: string): string
       return value;
     }
     case "file": {
-      const raw = readFileSync(ref.path, "utf8");
-      const trimmed = raw.replace(/\r?\n$/, "");
-      if (!trimmed) {
-        throw new Error(`Secret file for ${label} is empty.`);
-      }
-      return trimmed;
+      return readSecretFile(ref.path, label);
     }
     case "keychain": {
       if (process.platform !== "darwin") {
@@ -41,7 +159,13 @@ export function resolveSecret(ref: SecretRef | undefined, label: string): string
       const out = execFileSync(
         "/usr/bin/security",
         ["find-generic-password", "-s", ref.service, "-a", ref.account, "-w"],
-        { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+        {
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+          timeout: SECRET_LOOKUP_TIMEOUT_MS,
+          maxBuffer: SECRET_LOOKUP_MAX_BUFFER,
+          env: buildSanitizedChildEnv(),
+        },
       );
       const trimmed = out.replace(/\r?\n$/, "");
       if (!trimmed) {
@@ -50,9 +174,22 @@ export function resolveSecret(ref: SecretRef | undefined, label: string): string
       return trimmed;
     }
     case "op": {
+      if (typeof ref.reference !== "string" || !ref.reference.startsWith("op://")) {
+        throw new Error(
+          `Invalid 1Password secret reference for ${label}: reference must start with "op://".`,
+        );
+      }
+      if (/[\0\r\n]/.test(ref.reference)) {
+        throw new Error(
+          `Invalid 1Password secret reference for ${label}: control characters are not allowed.`,
+        );
+      }
       const out = execFileSync("op", ["read", ref.reference], {
         encoding: "utf8",
         stdio: ["ignore", "pipe", "pipe"],
+        timeout: SECRET_LOOKUP_TIMEOUT_MS,
+        maxBuffer: SECRET_LOOKUP_MAX_BUFFER,
+        env: buildSanitizedChildEnv(),
       });
       const trimmed = out.replace(/\r?\n$/, "");
       if (!trimmed) {
@@ -75,7 +212,7 @@ export function inspectSecretRefWarnings(ref: SecretRef | undefined, label: stri
       const mode = statSync(ref.path).mode & 0o777;
       if ((mode & 0o077) !== 0) {
         warnings.push(
-          `Security warning (${label}): secret file "${ref.path}" has overly permissive mode 0${mode.toString(8)}. Run \`chmod 0600 ${ref.path}\`.`,
+          `Security warning (${label}): secret file ${quoteShellPath(ref.path)} has overly permissive mode 0${mode.toString(8)}. Run \`chmod 0600 ${quoteShellPath(ref.path)}\`.`,
         );
       }
     } catch {

@@ -1,4 +1,4 @@
-import type { TargetExecutor } from "../transport/target.js";
+import { shellQuote, type TargetExecutor } from "../transport/target.js";
 
 export interface MacHealthReport {
   hostname: string;
@@ -33,8 +33,8 @@ export async function inspectMacHealth(exec: TargetExecutor): Promise<MacHealthR
     'if python3 -c "import subprocess, sys; r = subprocess.run([\'pbpaste\'], timeout=2, capture_output=True); sys.exit(r.returncode)" 2>/dev/null; then echo "PBOARD_OK=true"; else echo "PBOARD_OK=false"; fi',
     'echo "RESTORE_STATE=$(defaults read /Library/Preferences/com.apple.RemoteManagement RestoreMachineState 2>/dev/null || echo unset)"',
     'if systemextensionsctl list 2>/dev/null | grep -q "Karabiner-DriverKit-VirtualHIDDevice.*activated enabled"; then echo "KARABINER_ACTIVE=true"; else echo "KARABINER_ACTIVE=false"; fi',
-    `if [ -x "${helperPath}" ]; then echo "HELPER_OK=true"; else echo "HELPER_OK=false"; fi`,
-    `if [ -x "${vhidPath}" ]; then echo "VHID_OK=true"; else echo "VHID_OK=false"; fi`,
+    `if [ -x ${shellQuote(helperPath)} ]; then echo "HELPER_OK=true"; else echo "HELPER_OK=false"; fi`,
+    `if [ -x ${shellQuote(vhidPath)} ]; then echo "VHID_OK=true"; else echo "VHID_OK=false"; fi`,
     'if ioreg -n Root -d1 -a 2>/dev/null | grep -A1 CGSSessionScreenIsLocked | grep -q "<true/>"; then echo "SCREEN_LOCKED=true"; else echo "SCREEN_LOCKED=false"; fi',
   ].join("; ");
 

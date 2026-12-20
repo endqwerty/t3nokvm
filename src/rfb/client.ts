@@ -48,6 +48,51 @@ const ENC_COPYRECT = 1;
 const ENC_ZLIB = 6;
 const ENC_DESKTOP_SIZE = -223;
 
+const MIN_APPLE_DH_KEY_LENGTH = 128;
+const MAX_APPLE_DH_KEY_LENGTH = 512;
+const MAX_FB_DIMENSION = 16384;
+const MAX_FB_PIXELS = 67_108_864;
+const MAX_RECTS = 10_000;
+const MAX_FIELD_BYTES = 1024 * 1024;
+const MAX_BUFFERED_BYTES = 64 * 1024 * 1024;
+const MAX_TYPE_TEXT_CHARS = 4096;
+const MAX_SHORTCUT_KEYS = 8;
+
+function validateFramebufferSize(width: number, height: number): void {
+  if (
+    !Number.isInteger(width) ||
+    !Number.isInteger(height) ||
+    width < 1 ||
+    height < 1 ||
+    width > MAX_FB_DIMENSION ||
+    height > MAX_FB_DIMENSION
+  ) {
+    throw new Error(
+      `RFB framebuffer dimensions out of range: ${width}x${height} (max ${MAX_FB_DIMENSION}x${MAX_FB_DIMENSION}).`,
+    );
+  }
+  if (width * height > MAX_FB_PIXELS) {
+    throw new Error(
+      `RFB framebuffer pixel count ${width * height} exceeds limit ${MAX_FB_PIXELS}.`,
+    );
+  }
+}
+
+function validateRectBounds(
+  fbWidth: number,
+  fbHeight: number,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+): void {
+  if (w < 1 || h < 1 || x + w > fbWidth || y + h > fbHeight) {
+    throw new Error(
+      `RFB rectangle out of bounds: x=${x}, y=${y}, w=${w}, h=${h}, framebuffer=${fbWidth}x${fbHeight}.`,
+    );
+  }
+}
+
 class BufferedSocketReader {
   private chunks: Buffer[] = [];
   private totalBytes = 0;
@@ -61,6 +106,14 @@ class BufferedSocketReader {
 
   constructor(private readonly socket: Socket) {
     socket.on("data", (chunk: Buffer) => {
+      if (this.closedError) return;
+      if (this.totalBytes + chunk.length > MAX_BUFFERED_BYTES) {
+        this.fail(
+          new Error(`RFB buffered data exceeded the ${MAX_BUFFERED_BYTES} byte limit`),
+        );
+        this.socket.destroy();
+        return;
+      }
       this.chunks.push(chunk);
       this.totalBytes += chunk.length;
       this.tryResolve();
@@ -117,6 +170,14 @@ class BufferedSocketReader {
   }
 
   readExact(n: number, timeoutMs = 15000): Promise<Buffer> {
+    if (!Number.isInteger(n) || n < 0) {
+      return Promise.reject(new Error(`Invalid RFB read size: ${n}`));
+    }
+    if (n > MAX_BUFFERED_BYTES) {
+      return Promise.reject(
+        new Error(`RFB read size ${n} exceeds the ${MAX_BUFFERED_BYTES} byte buffer limit`),
+      );
+    }
     if (this.totalBytes >= n) {
       return Promise.resolve(this.take(n));
     }
@@ -139,6 +200,8 @@ export class RfbClient {
   private socket: Socket | null = null;
   private reader: BufferedSocketReader | null = null;
   private zlibInflater: Inflate | null = null;
+  private inflaterError: Error | null = null;
+  private abortInflate: ((err: Error) => void) | null = null;
   public width = 0;
   public height = 0;
   public desktopName = "";
@@ -176,7 +239,11 @@ export class RfbClient {
 
     this.socket = socket;
     this.reader = new BufferedSocketReader(socket);
-    this.zlibInflater = createInflate();
+    const inflater = createInflate();
+    this.zlibInflater = inflater;
+    inflater.on("error", (err) => {
+      this.failInflate(err);
+    });
 
     try {
       await this.completeHandshake(options, timeoutMs);
@@ -204,6 +271,9 @@ export class RfbClient {
     const numTypes = (await this.reader.readExact(1, timeoutMs))[0]!;
     if (numTypes === 0) {
       const reasonLen = (await this.reader.readExact(4, timeoutMs)).readUInt32BE(0);
+      if (reasonLen > MAX_FIELD_BYTES) {
+        throw new Error(`RFB handshake failure reason length ${reasonLen} exceeds limit.`);
+      }
       const reason = (await this.reader.readExact(reasonLen, timeoutMs)).toString("utf8");
       throw new Error(`RFB server rejected handshake: ${reason}`);
     }
@@ -221,6 +291,14 @@ export class RfbClient {
       const header = await this.reader.readExact(4, timeoutMs);
       const generator = header.readUInt16BE(0);
       const keyLength = header.readUInt16BE(2);
+      if (keyLength < MIN_APPLE_DH_KEY_LENGTH || keyLength > MAX_APPLE_DH_KEY_LENGTH) {
+        throw new Error(
+          `Apple RFB DH keyLength ${keyLength} is outside the supported range ${MIN_APPLE_DH_KEY_LENGTH}..${MAX_APPLE_DH_KEY_LENGTH}.`,
+        );
+      }
+      if (generator !== 2 && generator !== 5) {
+        throw new Error(`Apple RFB DH generator ${generator} is not allowed.`);
+      }
       const prime = await this.reader.readExact(keyLength, timeoutMs);
       const serverPublicKey = await this.reader.readExact(keyLength, timeoutMs);
 
@@ -245,7 +323,11 @@ export class RfbClient {
       let reason = `code ${secResult}`;
       try {
         const reasonLen = (await this.reader.readExact(4, 2000)).readUInt32BE(0);
-        reason = (await this.reader.readExact(reasonLen, 2000)).toString("utf8");
+        if (reasonLen > MAX_FIELD_BYTES) {
+          reason = `code ${secResult} (failure reason too large)`;
+        } else {
+          reason = (await this.reader.readExact(reasonLen, 2000)).toString("utf8");
+        }
       } catch {
         // Some servers close immediately without reason string
       }
@@ -257,9 +339,15 @@ export class RfbClient {
 
     // 6. ServerInit
     const serverInit = await this.reader.readExact(24, timeoutMs);
-    this.width = serverInit.readUInt16BE(0);
-    this.height = serverInit.readUInt16BE(2);
+    const width = serverInit.readUInt16BE(0);
+    const height = serverInit.readUInt16BE(2);
+    validateFramebufferSize(width, height);
     const nameLen = serverInit.readUInt32BE(20);
+    if (nameLen > MAX_FIELD_BYTES) {
+      throw new Error(`RFB desktop name length ${nameLen} exceeds limit ${MAX_FIELD_BYTES}.`);
+    }
+    this.width = width;
+    this.height = height;
     this.desktopName = (await this.reader.readExact(nameLen, timeoutMs)).toString("utf8");
     this.framebuffer = Buffer.alloc(this.width * this.height * 4, 0);
 
@@ -371,19 +459,34 @@ export class RfbClient {
 
   async readNextUpdate(timeoutMs = 15000): Promise<RfbUpdateEvent> {
     this.ensureConnected();
+    const reader = this.reader;
+    if (!reader) {
+      throw new Error("RFB reader not initialized");
+    }
     const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      const remaining = Math.max(500, deadline - Date.now());
-      const msgType = (await this.reader!.readExact(1, remaining))[0]!;
+    const remainingMs = (): number => {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw new Error("Timed out waiting for RFB FramebufferUpdate");
+      }
+      return remaining;
+    };
+
+    while (true) {
+      remainingMs();
+      const msgType = (await reader.readExact(1, remainingMs()))[0]!;
 
       if (msgType === 0) {
         // FramebufferUpdate
-        await this.reader!.readExact(1, remaining); // padding
-        const numRects = (await this.reader!.readExact(2, remaining)).readUInt16BE(0);
+        await reader.readExact(1, remainingMs()); // padding
+        const numRects = (await reader.readExact(2, remainingMs())).readUInt16BE(0);
+        if (numRects > MAX_RECTS) {
+          throw new Error(`RFB FramebufferUpdate rectangle count ${numRects} exceeds ${MAX_RECTS}.`);
+        }
         let resized = false;
 
         for (let i = 0; i < numRects; i++) {
-          const rectHdr = await this.reader!.readExact(12, remaining);
+          const rectHdr = await reader.readExact(12, remainingMs());
           const x = rectHdr.readUInt16BE(0);
           const y = rectHdr.readUInt16BE(2);
           const w = rectHdr.readUInt16BE(4);
@@ -391,22 +494,31 @@ export class RfbClient {
           const encoding = rectHdr.readInt32BE(8);
 
           if (encoding === ENC_DESKTOP_SIZE) {
+            validateFramebufferSize(w, h);
             this.width = w;
             this.height = h;
             this.framebuffer = Buffer.alloc(w * h * 4, 0);
             resized = true;
           } else if (encoding === ENC_RAW) {
-            const pixels = await this.reader!.readExact(w * h * 4, remaining);
+            validateRectBounds(this.width, this.height, x, y, w, h);
+            const pixelBytes = w * h * 4;
+            const pixels = await reader.readExact(pixelBytes, remainingMs());
             this.blitRaw(pixels, x, y, w, h);
           } else if (encoding === ENC_ZLIB) {
-            const zlen = (await this.reader!.readExact(4, remaining)).readUInt32BE(0);
-            const zdata = await this.reader!.readExact(zlen, remaining);
-            const pixels = await this.inflateZlibChunk(zdata, w * h * 4);
+            validateRectBounds(this.width, this.height, x, y, w, h);
+            const zlen = (await reader.readExact(4, remainingMs())).readUInt32BE(0);
+            if (zlen > MAX_FIELD_BYTES) {
+              throw new Error(`RFB Zlib rectangle length ${zlen} exceeds limit ${MAX_FIELD_BYTES}.`);
+            }
+            const zdata = await reader.readExact(zlen, remainingMs());
+            const pixels = await this.inflateZlibChunk(zdata, w * h * 4, remainingMs());
             this.blitRaw(pixels, x, y, w, h);
           } else if (encoding === ENC_COPYRECT) {
-            const src = await this.reader!.readExact(4, remaining);
+            validateRectBounds(this.width, this.height, x, y, w, h);
+            const src = await reader.readExact(4, remainingMs());
             const sx = src.readUInt16BE(0);
             const sy = src.readUInt16BE(2);
+            validateRectBounds(this.width, this.height, sx, sy, w, h);
             this.copyRect(sx, sy, x, y, w, h);
           } else {
             throw new Error(`Unsupported RFB rectangle encoding: ${encoding}`);
@@ -421,16 +533,19 @@ export class RfbClient {
         };
       } else if (msgType === 1) {
         // SetColourMapEntries
-        await this.reader!.readExact(3, remaining);
-        const count = (await this.reader!.readExact(2, remaining)).readUInt16BE(0);
-        await this.reader!.readExact(count * 6, remaining);
+        await reader.readExact(3, remainingMs());
+        const count = (await reader.readExact(2, remainingMs())).readUInt16BE(0);
+        await reader.readExact(count * 6, remainingMs());
       } else if (msgType === 2) {
         // Bell: ignore
       } else if (msgType === 3) {
         // ServerCutText (clipboard): drain and ignore so hung pboard never stalls control
-        await this.reader!.readExact(3, remaining);
-        const textLen = (await this.reader!.readExact(4, remaining)).readUInt32BE(0);
-        await this.reader!.readExact(textLen, remaining);
+        await reader.readExact(3, remainingMs());
+        const textLen = (await reader.readExact(4, remainingMs())).readUInt32BE(0);
+        if (textLen > MAX_FIELD_BYTES) {
+          throw new Error(`RFB ServerCutText length ${textLen} exceeds limit ${MAX_FIELD_BYTES}.`);
+        }
+        await reader.readExact(textLen, remainingMs());
         if (this.ignoreClipboard) {
           this.clipboardMessagesIgnored += 1;
         }
@@ -438,8 +553,6 @@ export class RfbClient {
         throw new Error(`Unexpected RFB server message type: ${msgType}`);
       }
     }
-
-    throw new Error("Timed out waiting for RFB FramebufferUpdate");
   }
 
   async captureFrame(timeoutMs = 15000): Promise<RfbFrame> {
@@ -482,33 +595,110 @@ export class RfbClient {
     this.blitRaw(temp, dx, dy, w, h);
   }
 
-  private inflateZlibChunk(zdata: Buffer, expectedBytes: number): Promise<Buffer> {
+  private failInflate(err: Error): void {
+    if (!this.inflaterError) {
+      this.inflaterError = err;
+    }
+    if (this.abortInflate) {
+      const abort = this.abortInflate;
+      this.abortInflate = null;
+      abort(err);
+    }
+    this.close();
+  }
+
+  private inflateZlibChunk(
+    zdata: Buffer,
+    expectedBytes: number,
+    timeoutMs: number,
+  ): Promise<Buffer> {
     return new Promise((resolve, reject) => {
-      const inflater = this.zlibInflater!;
+      const inflater = this.zlibInflater;
+      if (!inflater) {
+        reject(new Error("RFB zlib inflater not initialized"));
+        return;
+      }
+      if (this.inflaterError) {
+        reject(this.inflaterError);
+        return;
+      }
+      if (!Number.isSafeInteger(expectedBytes) || expectedBytes <= 0) {
+        reject(new Error(`Invalid RFB Zlib expected byte count: ${expectedBytes}`));
+        return;
+      }
+
       const chunks: Buffer[] = [];
       let total = 0;
+      let settled = false;
+      let timer: NodeJS.Timeout | null = null;
 
-      const onData = (chunk: Buffer) => {
-        chunks.push(chunk);
-        total += chunk.length;
-        if (total >= expectedBytes) {
-          cleanup();
-          resolve(Buffer.concat(chunks).subarray(0, expectedBytes));
-        }
-      };
-      const onError = (err: Error) => {
-        cleanup();
-        reject(err);
-      };
       const cleanup = () => {
         inflater.off("data", onData);
-        inflater.off("error", onError);
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (this.abortInflate === abort) {
+          this.abortInflate = null;
+        }
+      };
+      const settle = (err: Error | null, value?: Buffer) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (err) reject(err);
+        else resolve(value!);
+      };
+      const abort = (err: Error) => {
+        settle(err);
+      };
+      this.abortInflate = abort;
+
+      const onData = (chunk: Buffer) => {
+        if (settled) return;
+        if (total + chunk.length > expectedBytes) {
+          const err = new Error("RFB Zlib rectangle produced more data than expected");
+          this.failInflate(err);
+          settle(err);
+          return;
+        }
+        chunks.push(chunk);
+        total += chunk.length;
       };
 
+      timer = setTimeout(() => {
+        const err = new Error(`RFB Zlib inflate timed out after ${timeoutMs}ms`);
+        this.failInflate(err);
+        settle(err);
+      }, Math.max(1, timeoutMs));
+
       inflater.on("data", onData);
-      inflater.on("error", onError);
-      inflater.write(zdata);
-      inflater.flush();
+      try {
+        inflater.write(zdata, (writeErr) => {
+          if (writeErr) {
+            this.failInflate(writeErr);
+            settle(writeErr);
+            return;
+          }
+          if (settled) return;
+          inflater.flush(() => {
+            if (settled) return;
+            if (total < expectedBytes) {
+              settle(
+                new Error(
+                  `RFB Zlib rectangle truncated: expected ${expectedBytes} bytes, got ${total}`,
+                ),
+              );
+              return;
+            }
+            settle(null, Buffer.concat(chunks, total));
+          });
+        });
+      } catch (err) {
+        const wrapped = err instanceof Error ? err : new Error(String(err));
+        this.failInflate(wrapped);
+        settle(wrapped);
+      }
     });
   }
 
@@ -563,6 +753,9 @@ export class RfbClient {
 
   async sendKeyEvent(keysym: number, down: boolean): Promise<void> {
     this.ensureConnected();
+    if (!Number.isInteger(keysym) || keysym < 0 || keysym > 0xffffffff) {
+      throw new Error(`Invalid keysym: ${String(keysym)}`);
+    }
     const ks = keysym >>> 0;
     if (down) this.heldKeysyms.add(ks);
     else this.heldKeysyms.delete(ks);
@@ -605,6 +798,9 @@ export class RfbClient {
 
   async pressShortcut(shortcut: string): Promise<void> {
     const keysyms = parseShortcut(shortcut);
+    if (keysyms.length > MAX_SHORTCUT_KEYS) {
+      throw new Error(`Shortcut may contain at most ${MAX_SHORTCUT_KEYS} keys.`);
+    }
     for (const ks of keysyms) {
       await this.sendKeyEvent(ks, true);
       await delay(15);
@@ -616,7 +812,14 @@ export class RfbClient {
   }
 
   async typeText(text: string, delayMs = 20): Promise<void> {
-    for (const ch of text) {
+    if (!Number.isFinite(delayMs) || delayMs < 0) {
+      throw new Error("typeText delayMs must be a finite non-negative number.");
+    }
+    const chars = [...text];
+    if (chars.length > MAX_TYPE_TEXT_CHARS) {
+      throw new Error(`typeText payload exceeds the ${MAX_TYPE_TEXT_CHARS} character limit.`);
+    }
+    for (const ch of chars) {
       const ks = charToKeysym(ch);
       await this.sendKeyEvent(ks, true);
       await delay(delayMs);
@@ -629,12 +832,25 @@ export class RfbClient {
     this.closed = true;
     this.heldKeysyms.clear();
     this.lastPointerMask = 0;
+    if (this.abortInflate) {
+      const abort = this.abortInflate;
+      this.abortInflate = null;
+      abort(new Error("RFB client closed"));
+    }
+    const inflater = this.zlibInflater;
+    this.zlibInflater = null;
+    if (inflater) {
+      try {
+        inflater.destroy();
+      } catch {
+        // Inflater already destroyed.
+      }
+    }
     if (this.socket) {
       this.socket.destroy();
       this.socket = null;
     }
     this.reader = null;
-    this.zlibInflater = null;
   }
 
   private ensureConnected(): void {
