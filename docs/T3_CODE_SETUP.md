@@ -112,10 +112,32 @@ node dist/cli.js unkill
 
 ---
 
-## Step 5: Run Empirical Verification on Your MacBook
+## Step 6: Run Empirical Verification on Your MacBook
 
 ```bash
 node dist/cli.js verify --target macbook --out ./verify-reports/macbook
 ```
 
-Add `--include-destructive` to also run the live Lock Screen suspend + brokered unlock test. Inspect `./verify-reports/macbook/report.md` and `report.json` for full evidence and before/after PNG artifacts.
+Add `--include-destructive` to also run the live Lock Screen suspend + brokered unlock, `pboard` hang, and Keychain lock/unlock tests. Inspect `./verify-reports/macbook/report.md` and `report.json` for full evidence and before/after PNG artifacts.
+
+---
+
+## Complete MCP Tool Reference (18 Tools)
+
+| Tool | Purpose |
+| --- | --- |
+| `mac_status` | Host health (`screensharingd`, `pboard`, Keychain, FileVault, active prompts, policy/kill switch) |
+| `mac_screenshot` | PNG capture over native RFB (works at Lock Screen/LoginWindow) or ScreenCaptureKit |
+| `mac_inspect_prompts` | Detect open `SecurityAgent`, TCC, Keychain, and System Settings prompts + AX button coords |
+| `mac_click` / `mac_move` / `mac_scroll` | Pointer actions routed via `rfb`, `driverkit`, or `cgevent` (auto-scales Retina coords) |
+| `mac_type` / `mac_key` | Keyboard text & macOS shortcuts (`cmd+space`, `escape`, `return`) |
+| `mac_unlock_session` | Zero-exposure brokered unlock for Lock Screen, LoginWindow, or `SecurityAgent` (with safety guard) |
+| `mac_keychain_unlock` | Brokered `login.keychain-db` unlock (zero-argv Swift stdin) + auto-lock & partition-list hardening |
+| `mac_filevault_unlock` | Status, macOS 26+ Apple Silicon pre-boot SSH unlock, or `fdesetup authrestart` |
+| `mac_recover_services` | Restart hung `pboard` / `screensharingd`, set `RestoreMachineState=NO`, start `caffeinate` |
+| `mac_virtual_display` | Manage persistent headless `CGVirtualDisplay` (replaces HDMI dummy plugs) |
+| `mac_clipboard` | Explicit, 2-second timeout-isolated clipboard push/pull (never stalls RFB) |
+| `mac_wake_on_lan` | Send UDP Wake-on-LAN magic packets to wake a sleeping Mac |
+| `mac_power_status` | Inspect/configure `pmset autorestart`, `womp`, `restartfreeze`, and Apple LOM eligibility |
+| `mac_power_cycle` | Optional smart-plug hard power cycle (Shelly Gen2, Tasmota, Home Assistant) with 120s cooldown |
+| `mac_verify_prompts` | Run the empirical verification harness and write Markdown + JSON evidence reports |

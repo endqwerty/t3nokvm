@@ -16,8 +16,11 @@
 | **Hung Clipboard Daemon (`pboard`) Immunity & Recovery** | `pboard` (`killall -STOP pboard`) | N/A | **PASS** | N/A | Pass | Confirmed `pboardHealthy=false` during `SIGSTOP`, RFB still captured `2940x1912` without stalling, `mac_recover_services` restarted `pboard` and restored `pboardHealthy=true` without reboot. |
 | **Keychain Brokered Unlock & Disconnect Retention** | `securityd` + `com.apple.RemoteManagement` | N/A | **PASS** | N/A | Pass | Brokered `security unlock-keychain` read protected item (`SSH_KC_OK`) with zero password exposure. With `RestoreMachineState=NO`, RFB disconnect kept `CGSSessionScreenIsLocked = false`. *(macOS nuance: each independent SSH login gets its own `securityd` audit session, so SSH commands touching Keychain should unlock in the same shell or Aqua session.)* |
 | **Persistent 4K Headless Virtual Monitor (No HDMI Plug)** | `CGVirtualDisplay` (`t3nokvm-macos`) | N/A | **PASS** | N/A | Pass (EDID) | `t3nokvm-macos virtual-display --width 1920 --height 1080 --hidpi` enumerated `T3NoKVM Virtual Display` (`displayID: 4`, `3840 x 2160` 4K UHD Retina) in `SPDisplaysDataType`. |
+| **Native Zero-Argv Swift Keychain Unlock (`SecKeychainUnlock`)** | `Security.framework` (`t3nokvm-macos keychain-unlock`) | N/A | **PASS** | N/A | Pass | Live-verified on M4 MacBook Air (`Mac16,12`, macOS 15.7.4): `unlocked: true, statusCode: 0`, password read strictly from stdin with zero `ps`/argv exposure. |
+| **Persistent Incremental RFB Streaming (`TargetSession`)** | `screensharingd` + persistent SSH tunnel | N/A | **PASS** | N/A | Pass | Live-verified on `Mac16,12`: `2940x1912` stream connected, 3 back-to-back persistent inputs queued in `<1ms`, 3 incremental frames delivered; auto-reconnects with exponential backoff (`1s -> 15s`) after drops. |
+| **Self-Healing Aqua Watchdog (`t3nokvm-macos watchdog`)** | `gui/$UID` LaunchAgent (`DispatchSourceTimer`) | N/A | **PASS** | N/A | N/A | Live-verified on `Mac16,12`: after `killall -STOP pboard`, detected 2 failed probes, restarted `pboard`, and verified `postCheck=true` in under 2 seconds. Supports optional `--wifi-heal` gateway check + Wi-Fi bounce. |
 | **`CoreHID` (`HIDVirtualDevice`, macOS 15+)** | `CoreHID.framework` | N/A | **BLOCKED** for unentitled OSS | Use RFB or Karabiner instead | N/A | Empirically verified on both GitHub `macos-15` runner and MacBook Air 15.7.4: `sdkAvailable: true, virtualDeviceInitialized: false` without Apple's restricted `com.apple.developer.hid.virtual.device` entitlement. |
-| **FileVault Planned Reboot** | `fdesetup authrestart` | N/A | Supported (macOS 13-27) | N/A | Pass | Confirmed `FileVault is On.` on macOS 15.7.4 (`prebootSshSupported: false`; macOS 26 Tahoe+ adds native Apple Silicon pre-boot SSH unlock via `apple_ssh_and_filevault`). |
+| **FileVault Planned Reboot** | `fdesetup authrestart` | N/A | Supported (macOS 13-27) | N/A | Pass | Live-verified on `Mac16,12` (macOS 15.7.4): `FileVault is On.` and `fdesetup supportsauthrestart = true` (`prebootSshSupported: false`; macOS 26 Tahoe+ adds native Apple Silicon pre-boot SSH unlock via `apple_ssh_and_filevault`). |
 
 ### Key Takeaway
 **Native macOS Screen Sharing (`screensharingd` via Apple RFB Security Type 30) defeated every `CGEvent` synthetic-input restriction we tested on macOS 15.7.4 Sequoia with SIP and FileVault enabled, requiring zero external hardware and zero third-party DriverKit extensions.**
@@ -30,15 +33,18 @@ Two real-hardware engineering findings baked directly into `t3nokvm`:
 
 ## 2. Explicit Remaining Limitations vs. a Physical Hardware KVM
 
-Even with every interactive macOS prompt solved in pure software, a purely software solution has **hard physical boundaries** that only external hardware can cross:
+On **current Apple Silicon Macs (macOS 26 Tahoe and macOS 27 Golden Gate)**, Apple's native pre-boot SSH (`apple_ssh_and_filevault`) closes the cold-boot FileVault gap over Ethernet/Wi-Fi. Only **3 real hardware-only boundaries** remain:
 
-1. **Cold-Boot FileVault on macOS < 26 (or Intel Macs, or Pre-Boot Without Network)**
-   - Before macOS 26 (Tahoe) on Apple Silicon, no SSH daemon runs in the FileVault pre-boot environment. After an unexpected power outage on macOS 15 or older, you need physical access, macOS 26+ pre-boot SSH, FileVault disabled on a dedicated lab machine, or a physical KVM.
-2. **macOS Recovery Mode (`1TR`), Startup Options, DFU, and USB Mass-Storage OS Flashing**
-   - Holding the power button for Startup Options, interacting with Recovery OS, or mounting a bootable installer ISO over USB mass storage requires hardware.
-3. **Total Kernel Panic / Frozen Network Stack / Physical Power Cycling**
-   - If the macOS kernel panics or networking dies completely, SSH and RFB are unreachable. Remote hard power-cycling requires external hardware (for example, a $15 smart plug paired with `pmset autorestart 1`, or a hardware KVM with power actuation).
-4. **One-Time Physical Bootstrap**
-   - Enabling Remote Login and Screen Sharing must be performed once physically by the owner. This is intentional: macOS preserves owner authority so no remote software can silently backdoor a fresh Mac.
-5. **Biometric / Hardware-Presence-Only Prompts**
-   - Touch ID prompts with no password fallback (Apple Pay, hardware-presence Passkeys) require physical biometric presence (note that a USB-C hardware KVM cannot press Touch ID either; both rely on macOS's `"Use Password..."` fallback where offered).
+1. **Dead Network Stack (While macOS Is Running)**
+   - If Wi-Fi/Ethernet dies completely, SSH and RFB cannot reach the machine until connectivity returns. `t3nokvm` mitigates this with bounded exponential-backoff RFB auto-reconnect (`1s -> 15s`) and an optional `--wifi-heal` Aqua watchdog mode that bounces wedged macOS Wi-Fi interfaces after sustained gateway loss.
+   - *Note:* On a completely frozen kernel or frozen battery-powered MacBook, a plain USB-C hardware KVM cannot physically press the power button either; on AC-powered Mac minis/Studios, `t3nokvm`'s optional `mac_power_cycle` with a $15 Shelly/Tasmota smart plug covers hard power cycling.
+2. **Pre-OS Screens: macOS Recovery Mode (`1TR`), Startup Options, and USB Mass-Storage OS Flashing**
+   - Interacting with Recovery OS or mounting a bootable installer ISO over USB mass storage requires hardware. For Apple Silicon firmware revive/restore, a plain USB-C cable from a second Mac works via Apple Configurator (`cfgutil`).
+3. **One-Time Physical Bootstrap (5 Seconds)**
+   - Enabling Remote Login and Screen Sharing must be toggled once physically by the owner. This is intentional: macOS preserves owner authority so no remote software can silently take over a fresh Mac.
+
+### Additional Caveat on Older macOS (macOS 15 Sequoia or Earlier)
+4. **Cold-Boot FileVault Unlock on Pre-Tahoe Macs (macOS <= 15 or Intel)**
+   - Before macOS 26 (Tahoe) on Apple Silicon, no SSH daemon runs in the FileVault pre-boot environment. Planned reboots work via `fdesetup authrestart`, but an unexpected power outage requires physical input, macOS 26+, or external hardware.
+
+*(Biometric-only prompts like Apple Pay or hardware-presence Passkeys with no password fallback require physical touch on both `t3nokvm` and physical USB-C KVMs.)*
