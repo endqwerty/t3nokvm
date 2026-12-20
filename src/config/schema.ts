@@ -116,6 +116,7 @@ export type TargetConfig = z.infer<typeof TargetConfigSchema>;
 export const SystemPolicyConfigSchema = z.object({
   version: z.literal(1).default(1),
   policyMode: PolicyModeSchema.default("owner-approved"),
+  allowSsh: z.boolean().optional(),
   leasesFile: SafePathSchema.optional(),
   ownerKeyFile: SafePathSchema.optional(),
   ownerPublicKeyFile: SafePathSchema.optional(),
@@ -130,6 +131,7 @@ export const T3NoKVMConfigSchema = z.object({
   version: z.literal(1).default(1),
   defaultTarget: z.string().default("local"),
   policyMode: PolicyModeSchema.default("owner-approved"),
+  allowSsh: z.boolean().default(true),
   killSwitchFile: SafePathSchema.optional(),
   systemKillSwitchFile: SafePathSchema.optional(),
   ownerKeyFile: SafePathSchema.optional(),

@@ -1,4 +1,5 @@
-import { shellQuote, type TargetExecutor } from "../transport/target.js";
+import { isAbsolute } from "node:path";
+import { isLocalExecutable, shellQuote, type TargetExecutor } from "../transport/target.js";
 
 export interface PromptButton {
   title: string;
@@ -27,6 +28,8 @@ export interface DetectedPrompt {
 export interface PromptInspectionResult {
   source: "t3nokvm-macos-helper" | "quartz-window-list" | "unavailable";
   available: boolean;
+  axTrusted?: boolean;
+  screenLocked?: boolean | null;
   hasProtectedPrompt: boolean;
   prompts: DetectedPrompt[];
   error?: string;
@@ -52,6 +55,15 @@ export interface FocusInspectionResult {
   error?: string;
 }
 
+export interface QuartzWindowEntry {
+  ownerName: string;
+  windowTitle: string;
+  pid: number;
+  layer: number;
+  alpha?: number;
+  bounds: { x: number; y: number; width: number; height: number };
+}
+
 const PROTECTED_OWNERS: Record<string, DetectedPrompt["kind"]> = {
   SecurityAgent: "security-agent",
   CoreServicesUIAgent: "tcc-consent",
@@ -59,57 +71,185 @@ const PROTECTED_OWNERS: Record<string, DetectedPrompt["kind"]> = {
   universalAccessAuthWarn: "tcc-consent",
   CoreAuthUI: "security-agent",
   LocalAuthenticationUIAgent: "security-agent",
+  LocalAuthenticationRemoteService: "security-agent",
+  LocalAuthenticationRemoteServic: "security-agent",
   AuthenticationServicesAgent: "security-agent",
   loginwindow: "loginwindow",
   "Keychain Circle Notification": "keychain",
 };
 
+const CHROME_OWNERS = new Set([
+  "Window Server",
+  "Wallpaper",
+  "Dock",
+  "Control Center",
+  "Notification Center",
+]);
+
+export function classifyQuartzWindows(
+  onscreen: QuartzWindowEntry[],
+  remoteAuthWindows: QuartzWindowEntry[] = [],
+): DetectedPrompt[] {
+  const prompts: DetectedPrompt[] = [];
+
+  for (const item of onscreen) {
+    if (item.bounds.width <= 80 || item.bounds.height <= 40) continue;
+    let kind: DetectedPrompt["kind"] | null = PROTECTED_OWNERS[item.ownerName] ?? null;
+    if (
+      !kind &&
+      (item.ownerName === "System Settings" || item.ownerName === "System Preferences") &&
+      /Privacy|Security|Accessibility|Protection Override|Screen|Disk|Extensions/i.test(
+        item.windowTitle,
+      )
+    ) {
+      kind = "system-settings-privacy";
+    }
+    if (kind === "security-agent" && /keychain/i.test(item.windowTitle)) {
+      kind = "keychain";
+    }
+    // Ignore background loginwindow wallpaper layers (layer < 0)
+    if (kind === "loginwindow" && item.layer < 0) {
+      continue;
+    }
+    if (kind) {
+      prompts.push({
+        kind,
+        ownerName: item.ownerName,
+        windowTitle: item.windowTitle,
+        pid: item.pid,
+        bounds: item.bounds,
+        buttons: [],
+        requiresElevatedBackend: true,
+      });
+    }
+  }
+
+  const hasAuthPrompt = prompts.some(
+    (p) => p.kind === "security-agent" || p.kind === "keychain",
+  );
+  if (!hasAuthPrompt && remoteAuthWindows.length > 0) {
+    const topmostDialog = onscreen.find((w) => {
+      const alpha = w.alpha ?? 1;
+      return (
+        w.layer >= 0 &&
+        w.layer < 20 &&
+        alpha > 0 &&
+        !CHROME_OWNERS.has(w.ownerName) &&
+        w.bounds.width > 80 &&
+        w.bounds.height > 40
+      );
+    });
+    if (topmostDialog && topmostDialog.bounds.width <= 900 && topmostDialog.bounds.height <= 800) {
+      const top = topmostDialog.bounds;
+      const hosted = remoteAuthWindows.some((w) => {
+        const alpha = w.alpha ?? 1;
+        const b = w.bounds;
+        if (!w.ownerName.startsWith("LocalAuthenticationRemoteServic") || alpha <= 0) {
+          return false;
+        }
+        if (b.width < 80 || b.height < 20) return false;
+        if (b.x === 0 && b.width === 500 && b.height === 500) return false;
+        return (
+          b.x >= top.x - 4 &&
+          b.y >= top.y - 4 &&
+          b.x + b.width <= top.x + top.width + 4 &&
+          b.y + b.height <= top.y + top.height + 4
+        );
+      });
+      if (hosted) {
+        prompts.push({
+          kind: "security-agent",
+          ownerName: "LocalAuthenticationRemoteService",
+          windowTitle: topmostDialog.windowTitle || topmostDialog.ownerName,
+          pid: topmostDialog.pid,
+          bounds: top,
+          buttons: [],
+          requiresElevatedBackend: true,
+        });
+      }
+    }
+  }
+
+  return prompts;
+}
+
 export async function inspectActivePrompts(
   exec: TargetExecutor,
+  opts: { includeButtons?: boolean } = {},
 ): Promise<PromptInspectionResult> {
   const helperPath = exec.target.macosHelperPath ?? "/usr/local/bin/t3nokvm-macos";
+  const helperArgs =
+    opts.includeButtons === false ? ["inspect-prompts", "--no-buttons"] : ["inspect-prompts"];
 
-  // 1. Prefer native Swift helper (`t3nokvm-macos inspect-prompts`) if installed (includes AXUIElement buttons)
-  const helperRes = await exec.execShell(
-    `if [ -x ${shellQuote(helperPath)} ]; then ${shellQuote(helperPath)} inspect-prompts; fi`,
-    { timeoutMs: 8000 },
-  );
-  if (helperRes.exitCode === 0 && helperRes.stdout.trim().startsWith("{")) {
+  // 1. Prefer native Swift helper (`t3nokvm-macos inspect-prompts`) if installed (includes SecCode verification & AX buttons)
+  let helperOut = "";
+  let helperExit = 127;
+  if (exec.target.mode === "local" && isAbsolute(helperPath)) {
+    if (isLocalExecutable(helperPath)) {
+      try {
+        const helperRes = await exec.execBinary(helperPath, helperArgs, { timeoutMs: 8000 });
+        helperOut = helperRes.stdout;
+        helperExit = helperRes.exitCode;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code !== "ENOENT" && code !== "EACCES") {
+          throw err;
+        }
+      }
+    }
+  } else {
+    const flagStr = opts.includeButtons === false ? " --no-buttons" : "";
+    const helperRes = await exec.execShell(
+      `if [ -x ${shellQuote(helperPath)} ]; then ${shellQuote(helperPath)} inspect-prompts${flagStr}; fi`,
+      { timeoutMs: 8000 },
+    );
+    helperOut = helperRes.stdout;
+    helperExit = helperRes.exitCode;
+  }
+
+  if (helperExit === 0 && helperOut.trim().startsWith("{")) {
     try {
-      const parsed = JSON.parse(helperRes.stdout) as Partial<PromptInspectionResult>;
+      const parsed = JSON.parse(helperOut) as Partial<PromptInspectionResult>;
       if (Array.isArray(parsed.prompts)) {
         const available = parsed.available !== false;
-        return {
+        const result: PromptInspectionResult = {
           source: available ? "t3nokvm-macos-helper" : "unavailable",
           available,
           hasProtectedPrompt: Boolean(parsed.hasProtectedPrompt),
           prompts: parsed.prompts,
           error: parsed.error,
         };
+        if (typeof parsed.axTrusted === "boolean") {
+          result.axTrusted = parsed.axTrusted;
+        }
+        if (parsed.screenLocked === true || parsed.screenLocked === false || parsed.screenLocked === null) {
+          result.screenLocked = parsed.screenLocked;
+        }
+        return result;
       }
     } catch {
       // Fall through to Quartz window list fallback
     }
   }
 
-  // 2. Fallback: inspect on-screen window list via macOS system python3 + Quartz
+  // 2. Fallback: inspect on-screen + hosted remote auth window list via macOS system python3 + Quartz
   const py = [
     "import json, sys",
     "try:",
     "    import Quartz",
-    "    wins = Quartz.CGWindowListCopyWindowInfo(Quartz.kCGWindowListOptionOnScreenOnly, Quartz.kCGNullWindowID)",
-    "    if wins is None:",
+    "    def conv(wins):",
+    "        out = []",
+    "        for w in wins:",
+    "            b = w.get('kCGWindowBounds', {}) or {}",
+    "            out.append({'ownerName': str(w.get('kCGWindowOwnerName', '')), 'windowTitle': str(w.get('kCGWindowName', '')), 'pid': int(w.get('kCGWindowOwnerPID', 0)), 'layer': int(w.get('kCGWindowLayer', 0)), 'alpha': float(w.get('kCGWindowAlpha', 1.0)), 'bounds': {'x': float(b.get('X', 0)), 'y': float(b.get('Y', 0)), 'width': float(b.get('Width', 0)), 'height': float(b.get('Height', 0))}})",
+    "        return out",
+    "    onscreen = Quartz.CGWindowListCopyWindowInfo(Quartz.kCGWindowListOptionOnScreenOnly, Quartz.kCGNullWindowID)",
+    "    if onscreen is None:",
     "        print(json.dumps({'error': 'CGWindowListCopyWindowInfo returned None'}))",
     "        sys.exit(2)",
-    "    out = []",
-    "    for w in wins:",
-    "        owner = str(w.get('kCGWindowOwnerName', ''))",
-    "        name = str(w.get('kCGWindowName', ''))",
-    "        layer = int(w.get('kCGWindowLayer', 0))",
-    "        b = w.get('kCGWindowBounds', {}) or {}",
-    "        if owner in ('SecurityAgent', 'CoreServicesUIAgent', 'UserNotificationCenter', 'universalAccessAuthWarn', 'CoreAuthUI', 'LocalAuthenticationUIAgent', 'AuthenticationServicesAgent', 'loginwindow', 'System Settings', 'System Preferences') and float(b.get('Width', 0)) > 80 and float(b.get('Height', 0)) > 40:",
-    "            out.append({'ownerName': owner, 'windowTitle': name, 'pid': int(w.get('kCGWindowOwnerPID', 0)), 'layer': layer, 'bounds': {'x': float(b.get('X', 0)), 'y': float(b.get('Y', 0)), 'width': float(b.get('Width', 0)), 'height': float(b.get('Height', 0))}})",
-    "    print(json.dumps(out))",
+    "    all_wins = Quartz.CGWindowListCopyWindowInfo(Quartz.kCGWindowListOptionAll, Quartz.kCGNullWindowID) or []",
+    "    remote = [w for w in conv(all_wins) if w['ownerName'].startswith('LocalAuthenticationRemoteServic')]",
+    "    print(json.dumps({'onscreen': conv(onscreen), 'remote': remote}))",
     "except Exception as e:",
     "    print(json.dumps({'error': str(e)}))",
     "    sys.exit(2)",
@@ -142,55 +282,41 @@ export async function inspectActivePrompts(
     };
   }
 
-  if (!Array.isArray(raw)) {
-    const errText =
-      raw && typeof raw === "object" && "error" in raw
-        ? String((raw as { error: unknown }).error)
-        : "Unexpected non-array prompt inspection response";
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     return {
       source: "unavailable",
       available: false,
       hasProtectedPrompt: false,
       prompts: [],
-      error: errText,
+      error: "Unexpected Quartz prompt inspection response",
     };
   }
 
-  const prompts: DetectedPrompt[] = [];
-  for (const item of raw as Array<{
-    ownerName: string;
-    windowTitle: string;
-    pid: number;
-    layer: number;
-    bounds: { x: number; y: number; width: number; height: number };
-  }>) {
-    let kind: DetectedPrompt["kind"] | null = PROTECTED_OWNERS[item.ownerName] ?? null;
-    if (
-      !kind &&
-      (item.ownerName === "System Settings" || item.ownerName === "System Preferences") &&
-      /Privacy|Security|Accessibility|Screen|Disk|Extensions/i.test(item.windowTitle)
-    ) {
-      kind = "system-settings-privacy";
-    }
-    if (kind === "security-agent" && /keychain/i.test(item.windowTitle)) {
-      kind = "keychain";
-    }
-    // Ignore background loginwindow wallpaper layers (layer < 0)
-    if (kind === "loginwindow" && item.layer < 0) {
-      continue;
-    }
-    if (kind) {
-      prompts.push({
-        kind,
-        ownerName: item.ownerName,
-        windowTitle: item.windowTitle,
-        pid: item.pid,
-        bounds: item.bounds,
-        buttons: [],
-        requiresElevatedBackend: true,
-      });
-    }
+  const obj = raw as { error?: unknown; onscreen?: unknown; remote?: unknown };
+  if ("error" in obj && obj.error !== undefined) {
+    return {
+      source: "unavailable",
+      available: false,
+      hasProtectedPrompt: false,
+      prompts: [],
+      error: String(obj.error),
+    };
   }
+
+  if (!Array.isArray(obj.onscreen)) {
+    return {
+      source: "unavailable",
+      available: false,
+      hasProtectedPrompt: false,
+      prompts: [],
+      error: "Missing onscreen window array in Quartz prompt inspection response",
+    };
+  }
+
+  const prompts = classifyQuartzWindows(
+    obj.onscreen as QuartzWindowEntry[],
+    Array.isArray(obj.remote) ? (obj.remote as QuartzWindowEntry[]) : [],
+  );
 
   return {
     source: "quartz-window-list",
@@ -207,10 +333,13 @@ export async function inspectActivePrompts(
  */
 export async function detectProtectedPrompts(
   exec: TargetExecutor,
-  inspector: (exec: TargetExecutor) => Promise<PromptInspectionResult> = inspectActivePrompts,
+  inspector?: (exec: TargetExecutor) => Promise<PromptInspectionResult>,
+  opts: { includeButtons?: boolean } = {},
 ): Promise<ProtectedPromptDetection> {
   try {
-    const inspection = await inspector(exec);
+    const inspection = inspector
+      ? await inspector(exec)
+      : await inspectActivePrompts(exec, opts);
     if (!inspection || inspection.available !== true) {
       return {
         protectedActive: true,
@@ -254,11 +383,27 @@ export async function detectProtectedPrompts(
 export async function inspectFocus(exec: TargetExecutor): Promise<FocusInspectionResult> {
   const helperPath = exec.target.macosHelperPath ?? "/usr/local/bin/t3nokvm-macos";
   try {
-    const res = await exec.execShell(
-      `if [ -x ${shellQuote(helperPath)} ]; then ${shellQuote(helperPath)} inspect-focus; else exit 127; fi`,
-      { timeoutMs: 8000 },
-    );
-    if (res.exitCode === 127) {
+    let exitCode = 127;
+    let stdout = "";
+    let stderr = "";
+    if (exec.target.mode === "local" && isAbsolute(helperPath)) {
+      if (isLocalExecutable(helperPath)) {
+        const res = await exec.execBinary(helperPath, ["inspect-focus"], { timeoutMs: 8000 });
+        exitCode = res.exitCode;
+        stdout = res.stdout;
+        stderr = res.stderr;
+      }
+    } else {
+      const res = await exec.execShell(
+        `if [ -x ${shellQuote(helperPath)} ]; then ${shellQuote(helperPath)} inspect-focus; else exit 127; fi`,
+        { timeoutMs: 8000 },
+      );
+      exitCode = res.exitCode;
+      stdout = res.stdout;
+      stderr = res.stderr;
+    }
+
+    if (exitCode === 127) {
       return {
         available: false,
         frontmostApp: "",
@@ -269,7 +414,7 @@ export async function inspectFocus(exec: TargetExecutor): Promise<FocusInspectio
         error: `Native helper "${helperPath}" is not installed or not executable.`,
       };
     }
-    if (res.exitCode !== 0 || !res.stdout.trim().startsWith("{")) {
+    if (exitCode !== 0 || !stdout.trim().startsWith("{")) {
       return {
         available: false,
         frontmostApp: "",
@@ -277,11 +422,11 @@ export async function inspectFocus(exec: TargetExecutor): Promise<FocusInspectio
         focusedRole: "",
         isSecureTextField: false,
         ownedByProtectedAuth: false,
-        error: (res.stdout + " " + res.stderr).trim() || `inspect-focus exited ${res.exitCode}`,
+        error: (stdout + " " + stderr).trim() || `inspect-focus exited ${exitCode}`,
       };
     }
 
-    const parsed = JSON.parse(res.stdout.trim()) as Partial<FocusInspectionResult>;
+    const parsed = JSON.parse(stdout.trim()) as Partial<FocusInspectionResult>;
     const verifiedCodeSignature =
       typeof parsed.verifiedCodeSignature === "boolean"
         ? parsed.verifiedCodeSignature

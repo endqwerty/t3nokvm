@@ -53,7 +53,7 @@ import { sendWakeOnLan } from "../power/wol.js";
 import { AuditLogger } from "../security/audit.js";
 import { PolicyEngine, type Capability } from "../security/policy.js";
 import { inspectTargetSecretWarnings } from "../security/secrets.js";
-import { TargetExecutor } from "../transport/target.js";
+import { evictRfbPool, TargetExecutor } from "../transport/target.js";
 import { runMacVerificationSuite } from "../verify/runner.js";
 import { resolveVerificationScenarioIds } from "../verify/scenarios.js";
 
@@ -226,8 +226,25 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
     const policy = createPolicy(config);
     const audit = new AuditLogger(getAuditLogPath(config));
 
+    if (!config.allowSsh && (target.mode === "ssh" || action === "mac_filevault_preboot-unlock")) {
+      const reason = "SSH access is disabled by configuration (allowSsh=false).";
+      audit.record({
+        actor,
+        target: target.id,
+        action,
+        capability,
+        decision: "deny",
+        reason,
+        metadata,
+      });
+      throw new Error(`Policy denied "${action}": ${reason}`);
+    }
+
     const decision = policy.evaluate(capability, target.id);
     if (!decision.allowed) {
+      if (policy.isKilled()) {
+        evictRfbPool();
+      }
       audit.record({
         actor,
         target: target.id,
@@ -250,7 +267,12 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
       metadata,
     });
 
-    return { config, exec: new TargetExecutor(target), audit, policy };
+    return {
+      config,
+      exec: new TargetExecutor(target, { poolRfb: true, allowSsh: config.allowSsh }),
+      audit,
+      policy,
+    };
   }
 
   /**
@@ -274,9 +296,27 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
     const target = resolveTarget(config, targetId);
     const policy = createPolicy(config);
     const audit = new AuditLogger(getAuditLogPath(config));
-    const exec = new TargetExecutor(target);
+
+    if (!config.allowSsh && (target.mode === "ssh" || action === "mac_filevault_preboot-unlock")) {
+      const reason = "SSH access is disabled by configuration (allowSsh=false).";
+      audit.record({
+        actor,
+        target: target.id,
+        action,
+        capability: "input",
+        decision: "deny",
+        reason,
+        metadata,
+      });
+      throw new Error(`Policy denied "${action}": ${reason}`);
+    }
+
+    const exec = new TargetExecutor(target, { poolRfb: true, allowSsh: config.allowSsh });
 
     if (policy.isKilled() || config.policyMode === "observe") {
+      if (policy.isKilled()) {
+        evictRfbPool();
+      }
       const earlyDecision = policy.evaluate("input", target.id);
       audit.record({
         actor,
@@ -290,7 +330,9 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
       throw new Error(`Policy denied "${action}": ${earlyDecision.reason}`);
     }
 
-    const promptCheck = await detectProtectedPrompts(exec, options.inspectPrompts);
+    const promptCheck = await detectProtectedPrompts(exec, options.inspectPrompts, {
+      includeButtons: false,
+    });
     let focus: FocusInspectionResult | null = null;
     let focusError: string | undefined;
     let focusProtected = false;
@@ -403,13 +445,21 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
         .boolean()
         .optional()
         .describe("Use ScreenCaptureKit via t3nokvm-macos helper when available instead of RFB"),
+      maxWidth: z
+        .number()
+        .int()
+        .min(0)
+        .optional()
+        .describe("Maximum returned PNG width in pixels (default 1920 to keep 4K/5K payloads compact; pass 0 for native resolution)"),
     },
-    async ({ target, preferScreenCaptureKit }) => {
+    async ({ target, preferScreenCaptureKit, maxWidth }) => {
+      const effectiveMaxWidth = maxWidth ?? 1920;
       const { exec } = guard("observe", "mac_screenshot", target, {
         preferScreenCaptureKit: Boolean(preferScreenCaptureKit),
+        maxWidth: effectiveMaxWidth,
       });
       const [capture, prompts] = await Promise.all([
-        captureScreenshot(exec, Boolean(preferScreenCaptureKit)),
+        captureScreenshot(exec, Boolean(preferScreenCaptureKit), { maxWidth: effectiveMaxWidth }),
         inspectActivePrompts(exec).catch(() => null),
       ]);
 
@@ -427,9 +477,13 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
                 backendUsed: capture.backendUsed,
                 width: capture.width,
                 height: capture.height,
+                framebufferWidth: capture.framebufferWidth,
+                framebufferHeight: capture.framebufferHeight,
                 logicalWidth: capture.logicalWidth,
                 logicalHeight: capture.logicalHeight,
                 scaleFactor: capture.scaleFactor,
+                imageScaleToLogical: capture.imageScaleToLogical,
+                imageScaleToFramebuffer: capture.imageScaleToFramebuffer,
                 desktopName: capture.desktopName,
                 prompts,
               },
@@ -470,9 +524,9 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
       clickCount: z.number().int().min(1).max(3).optional(),
       backend: BackendTypeSchema.optional(),
       coordinateSpace: z
-        .enum(["logical", "framebuffer"])
+        .enum(["logical", "framebuffer", "image"])
         .optional()
-        .describe("Coordinate system: 'logical' (1x Quartz/AX points, auto-scaled for Retina RFB) or 'framebuffer' (raw PNG pixels)"),
+        .describe("Coordinate system: 'logical' (1x Quartz/AX points), 'framebuffer' (unscaled RFB pixels), or 'image' (pixels read from the last mac_screenshot PNG)"),
     },
     async ({ target, x, y, button, clickCount, backend, coordinateSpace }) => {
       const { exec, protectedActive } = await guardInput("mac_click", target, {
@@ -509,13 +563,23 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
       x: z.number(),
       y: z.number(),
       backend: BackendTypeSchema.optional(),
+      coordinateSpace: z
+        .enum(["logical", "framebuffer", "image"])
+        .optional()
+        .describe("Coordinate system: 'logical' (1x Quartz/AX points), 'framebuffer' (unscaled RFB pixels), or 'image' (pixels read from the last mac_screenshot PNG)"),
     },
-    async ({ target, x, y, backend }) => {
-      const { exec, protectedActive } = await guardInput("mac_move", target, { x, y, backend });
+    async ({ target, x, y, backend, coordinateSpace }) => {
+      const { exec, protectedActive } = await guardInput("mac_move", target, {
+        x,
+        y,
+        backend,
+        coordinateSpace: coordinateSpace ?? "logical",
+      });
       const res = await performMove(exec, {
         x,
         y,
         backend,
+        coordinateSpace,
         isProtectedContext: protectedActive,
       });
       return {
@@ -534,19 +598,25 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
       y: z.number(),
       deltaY: z.number().int(),
       backend: BackendTypeSchema.optional(),
+      coordinateSpace: z
+        .enum(["logical", "framebuffer", "image"])
+        .optional()
+        .describe("Coordinate system: 'logical' (1x Quartz/AX points), 'framebuffer' (unscaled RFB pixels), or 'image' (pixels read from the last mac_screenshot PNG)"),
     },
-    async ({ target, x, y, deltaY, backend }) => {
+    async ({ target, x, y, deltaY, backend, coordinateSpace }) => {
       const { exec, protectedActive } = await guardInput("mac_scroll", target, {
         x,
         y,
         deltaY,
         backend,
+        coordinateSpace: coordinateSpace ?? "logical",
       });
       const res = await performScroll(exec, {
         x,
         y,
         deltaY,
         backend,
+        coordinateSpace,
         isProtectedContext: protectedActive,
       });
       return {
@@ -676,13 +746,15 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
         };
       }
 
-      const { exec } = guard("filevault", `mac_filevault_${action}`, target, {
+      const { config, exec } = guard("filevault", `mac_filevault_${action}`, target, {
         action,
         delayMinutes,
       });
 
       if (action === "preboot-unlock") {
-        const res = await unlockPrebootFileVaultOverSsh(exec.target);
+        const res = await unlockPrebootFileVaultOverSsh(exec.target, {
+          allowSsh: config.allowSsh,
+        });
         return {
           content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
         };
@@ -926,5 +998,16 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
 export async function startStdioMcpServer(): Promise<void> {
   const server = createNoKvmMcpServer();
   const transport = new StdioServerTransport();
+  transport.onclose = () => {
+    evictRfbPool();
+  };
+  process.once("SIGINT", () => {
+    evictRfbPool(undefined, { syncOnly: true });
+    process.exit(130);
+  });
+  process.once("SIGTERM", () => {
+    evictRfbPool(undefined, { syncOnly: true });
+    process.exit(143);
+  });
   await server.connect(transport);
 }

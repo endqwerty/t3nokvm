@@ -1,14 +1,26 @@
 import { EventEmitter } from "node:events";
 import type { TargetConfig } from "../config/schema.js";
-import { RfbClient, type RfbFrame } from "../rfb/client.js";
+import {
+  RFB_TYPE_DELAY_MS_PROTECTED,
+  RfbClient,
+  type RfbRawFrame,
+} from "../rfb/client.js";
+import {
+  downscaleRgbaToRgb24,
+  encodeRgb24ToPng,
+  encodeRgbaToPng,
+} from "../rfb/png.js";
 import { resolveSecret } from "../security/secrets.js";
 import { openSshTunnel, type ManagedSshTunnel } from "../transport/ssh.js";
+import { targetConnectionFingerprint } from "../transport/target.js";
 
 export interface StreamFramePayload {
   seq: number;
   timestamp: number;
   width: number;
   height: number;
+  framebufferWidth: number;
+  framebufferHeight: number;
   pngBase64: string;
   desktopName: string;
 }
@@ -24,16 +36,18 @@ export interface TargetSessionOptions {
   initialReconnectDelayMs?: number;
   maxReconnectDelayMs?: number;
   isKilled?: () => boolean;
+  /** Downscale streamed PNG width for browser viewers (0 = native resolution). Default 1920. */
+  maxWidth?: number;
+  allowSsh?: boolean;
 }
 
 const INPUT_RELEASE_TIMEOUT_MS = 1500;
 
 /**
  * Maintains a persistent SSH tunnel + persistent incremental RFB connection per target Mac.
- * Eliminates per-action reconnect overhead (drops input latency from ~2.5s to <150ms on LAN),
- * broadcasts incremental updates to subscribed UI viewers without polling idle desktops,
- * automatically reconnects with bounded exponential backoff when Wi-Fi/SSH drops,
- * and supports instant kill-switch teardown with automatic modifier/button release.
+ * Broadcasts incremental updates to subscribed UI viewers, automatically reconnects with
+ * bounded exponential backoff, serializes inputs, and supports instant kill-switch teardown
+ * with automatic modifier/button release.
  */
 export class TargetSession extends EventEmitter {
   private tunnel: ManagedSshTunnel | null = null;
@@ -47,11 +61,16 @@ export class TargetSession extends EventEmitter {
   private seq = 0;
   private lastFrame: StreamFramePayload | null = null;
   private lastEmitMs = 0;
+  private trailingEmitTimer: NodeJS.Timeout | null = null;
+  private pendingFrameClient: RfbClient | null = null;
   private minFrameIntervalMs = 100;
+  private inputQueue: Promise<unknown> = Promise.resolve();
   private readonly autoReconnect: boolean;
   private readonly initialReconnectDelayMs: number;
   private readonly maxReconnectDelayMs: number;
   private readonly isKilled?: () => boolean;
+  private readonly maxWidth: number;
+  private readonly allowSsh: boolean;
 
   constructor(
     public readonly target: TargetConfig,
@@ -62,6 +81,8 @@ export class TargetSession extends EventEmitter {
     this.initialReconnectDelayMs = options.initialReconnectDelayMs ?? 1000;
     this.maxReconnectDelayMs = options.maxReconnectDelayMs ?? 15000;
     this.isKilled = options.isKilled;
+    this.maxWidth = options.maxWidth ?? 1920;
+    this.allowSsh = options.allowSsh ?? true;
   }
 
   isActive(): boolean {
@@ -126,6 +147,9 @@ export class TargetSession extends EventEmitter {
   }
 
   private async connectInternal(): Promise<void> {
+    if (this.target.mode === "ssh" && !this.allowSsh) {
+      throw new Error("SSH access is disabled by configuration (allowSsh=false).");
+    }
     const generation = ++this.connectionGeneration;
     await this.teardownConnection();
     this.assertAttemptActive(generation);
@@ -138,6 +162,11 @@ export class TargetSession extends EventEmitter {
       let port = this.target.rfbPort;
 
       if (this.target.mode === "ssh" && this.target.rfbTunnelOverSsh) {
+        if (this.target.sshHostKeyStrict === false) {
+          throw new Error(
+            `Refusing to send RFB credentials over an SSH tunnel for target "${this.target.id}" with sshHostKeyStrict=false. Set sshHostKeyStrict: true first.`,
+          );
+        }
         tunnel = await openSshTunnel(this.target, this.target.rfbHost, this.target.rfbPort);
         this.assertAttemptActive(generation);
         host = tunnel.localHost;
@@ -161,8 +190,7 @@ export class TargetSession extends EventEmitter {
       });
       this.assertAttemptActive(generation);
 
-      // Fetch initial full frame immediately so viewers see screen right away
-      const initial = await client.captureFrame(15000);
+      const initial = await client.captureRawFrame(15000, { borrow: true });
       this.assertAttemptActive(generation);
 
       const committedClient = client;
@@ -180,22 +208,17 @@ export class TargetSession extends EventEmitter {
         this.emit("reconnected", { attempt: recoveredAttempt });
       }
 
-      // Start single-reader incremental RFB loop
       this.startIncrementalLoop(committedClient);
     } catch (err) {
       if (client) {
         try {
           client.close();
-        } catch {
-          // Ignore cleanup failures on a partially established connection.
-        }
+        } catch {}
       }
       if (tunnel) {
         try {
           tunnel.close();
-        } catch {
-          // Ignore cleanup failures on a partially established tunnel.
-        }
+        } catch {}
       }
       throw err;
     }
@@ -206,6 +229,37 @@ export class TargetSession extends EventEmitter {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+  }
+
+  private clearTrailingEmitTimer(): void {
+    if (this.trailingEmitTimer) {
+      clearTimeout(this.trailingEmitTimer);
+      this.trailingEmitTimer = null;
+    }
+    this.pendingFrameClient = null;
+  }
+
+  private scheduleTrailingEmit(client: RfbClient): void {
+    this.pendingFrameClient = client;
+    if (this.trailingEmitTimer) return;
+    const waitMs = Math.max(0, this.minFrameIntervalMs - (Date.now() - this.lastEmitMs));
+    this.trailingEmitTimer = setTimeout(() => {
+      const pending = this.pendingFrameClient;
+      this.trailingEmitTimer = null;
+      this.pendingFrameClient = null;
+      if (
+        !pending ||
+        this.closed ||
+        this.isKilledNow() ||
+        this.client !== pending ||
+        !pending.isConnected()
+      ) {
+        return;
+      }
+      try {
+        this.publishFrame(pending.snapshotRaw({ borrow: true }), true);
+      } catch {}
+    }, waitMs);
   }
 
   private scheduleReconnect(reason: string): void {
@@ -254,7 +308,6 @@ export class TargetSession extends EventEmitter {
           client.isConnected()
         ) {
           await client.requestUpdate(true);
-          // RFC 6143 allows long waits when desktop is completely idle
           const update = await client.readNextUpdate(60_000);
           if (this.streamingClient !== client || this.closed || this.isKilledNow()) break;
           if (update.resized) {
@@ -265,7 +318,10 @@ export class TargetSession extends EventEmitter {
           if (update.rectCount > 0 || update.resized) {
             const now = Date.now();
             if (now - this.lastEmitMs >= this.minFrameIntervalMs || update.resized) {
-              this.publishFrame(client.snapshot(), false);
+              this.clearTrailingEmitTimer();
+              this.publishFrame(client.snapshotRaw({ borrow: true }), update.resized);
+            } else {
+              this.scheduleTrailingEmit(client);
             }
           }
         }
@@ -289,33 +345,64 @@ export class TargetSession extends EventEmitter {
     })();
   }
 
-  private publishFrame(frame: RfbFrame, force: boolean): void {
+  private publishFrame(raw: RfbRawFrame, force: boolean): void {
     const now = Date.now();
     if (!force && now - this.lastEmitMs < this.minFrameIntervalMs) return;
     this.lastEmitMs = now;
     this.seq += 1;
+
+    let outWidth = raw.width;
+    let outHeight = raw.height;
+    let png: Buffer;
+    if (this.maxWidth > 0 && raw.width > this.maxWidth) {
+      outWidth = this.maxWidth;
+      outHeight = Math.max(1, Math.round((raw.height * this.maxWidth) / raw.width));
+      const rgb = downscaleRgbaToRgb24(raw.rgba, raw.width, raw.height, outWidth, outHeight);
+      png = encodeRgb24ToPng(rgb, outWidth, outHeight, { level: 1, filter: "sub" });
+    } else {
+      png = encodeRgbaToPng(raw.rgba, raw.width, raw.height, {
+        opaque: true,
+        level: 1,
+        filter: "sub",
+      });
+    }
+
     const payload: StreamFramePayload = {
       seq: this.seq,
       timestamp: now,
-      width: frame.width,
-      height: frame.height,
-      pngBase64: frame.png.toString("base64"),
-      desktopName: frame.desktopName,
+      width: outWidth,
+      height: outHeight,
+      framebufferWidth: raw.width,
+      framebufferHeight: raw.height,
+      pngBase64: png.toString("base64"),
+      desktopName: raw.desktopName,
     };
     this.lastFrame = payload;
     this.emit("frame", payload);
   }
 
+  private enqueueInput<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.inputQueue.then(fn, fn);
+    this.inputQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
   async snapshotNow(): Promise<StreamFramePayload> {
     const client = await this.ensureConnected();
-    const frame = client.snapshot();
-    this.publishFrame(frame, true);
+    const raw = client.snapshotRaw({ borrow: true });
+    this.clearTrailingEmitTimer();
+    this.publishFrame(raw, true);
     return this.lastFrame!;
   }
 
   async pointer(x: number, y: number, buttonMask: number): Promise<void> {
-    const client = await this.ensureConnected();
-    await client.sendPointerEvent(x, y, buttonMask);
+    return this.enqueueInput(async () => {
+      const client = await this.ensureConnected();
+      await client.sendPointerEvent(x, y, buttonMask);
+    });
   }
 
   async click(
@@ -324,28 +411,38 @@ export class TargetSession extends EventEmitter {
     button: "left" | "middle" | "right" = "left",
     clickCount = 1,
   ): Promise<void> {
-    const client = await this.ensureConnected();
-    await client.click(x, y, button, clickCount);
+    return this.enqueueInput(async () => {
+      const client = await this.ensureConnected();
+      await client.click(x, y, button, clickCount);
+    });
   }
 
   async scroll(x: number, y: number, deltaY: number): Promise<void> {
-    const client = await this.ensureConnected();
-    await client.scroll(x, y, deltaY);
+    return this.enqueueInput(async () => {
+      const client = await this.ensureConnected();
+      await client.scroll(x, y, deltaY);
+    });
   }
 
   async keyEvent(keysym: number, down: boolean): Promise<void> {
-    const client = await this.ensureConnected();
-    await client.sendKeyEvent(keysym, down);
+    return this.enqueueInput(async () => {
+      const client = await this.ensureConnected();
+      await client.sendKeyEvent(keysym, down);
+    });
   }
 
   async pressShortcut(shortcut: string): Promise<void> {
-    const client = await this.ensureConnected();
-    await client.pressShortcut(shortcut);
+    return this.enqueueInput(async () => {
+      const client = await this.ensureConnected();
+      await client.pressShortcut(shortcut);
+    });
   }
 
   async typeText(text: string): Promise<void> {
-    const client = await this.ensureConnected();
-    await client.typeText(text, 15);
+    return this.enqueueInput(async () => {
+      const client = await this.ensureConnected();
+      await client.typeText(text, RFB_TYPE_DELAY_MS_PROTECTED);
+    });
   }
 
   async releaseAllInputs(): Promise<void> {
@@ -379,6 +476,7 @@ export class TargetSession extends EventEmitter {
 
   private async teardownConnection(): Promise<void> {
     this.streamingClient = null;
+    this.clearTrailingEmitTimer();
     const client = this.client;
     const tunnel = this.tunnel;
     this.client = null;
@@ -391,16 +489,12 @@ export class TargetSession extends EventEmitter {
       if (client) {
         try {
           client.close();
-        } catch {
-          // Ignore close failures during teardown.
-        }
+        } catch {}
       }
       if (tunnel) {
         try {
           tunnel.close();
-        } catch {
-          // Ignore tunnel close failures during teardown.
-        }
+        } catch {}
       }
     }
   }
@@ -419,24 +513,36 @@ export interface TargetSessionManagerOptions {
 }
 
 export class TargetSessionManager {
-  private readonly sessions = new Map<string, TargetSession>();
+  private readonly sessions = new Map<
+    string,
+    { session: TargetSession; fingerprint: string; allowSsh: boolean }
+  >();
   private readonly isKilled?: () => boolean;
 
   constructor(options: TargetSessionManagerOptions | (() => boolean) = {}) {
     this.isKilled = typeof options === "function" ? options : options.isKilled;
   }
 
-  getOrCreate(target: TargetConfig): TargetSession {
-    let session = this.sessions.get(target.id);
-    if (!session) {
-      session = new TargetSession(target, { isKilled: this.isKilled });
-      this.sessions.set(target.id, session);
+  getOrCreate(
+    target: TargetConfig,
+    options: Omit<TargetSessionOptions, "isKilled"> = {},
+  ): TargetSession {
+    const fingerprint = targetConnectionFingerprint(target);
+    const allowSsh = options.allowSsh ?? true;
+    const existing = this.sessions.get(target.id);
+    if (existing && existing.fingerprint === fingerprint && existing.allowSsh === allowSsh) {
+      return existing.session;
     }
+    if (existing) {
+      void existing.session.close().catch(() => {});
+    }
+    const session = new TargetSession(target, { ...options, isKilled: this.isKilled });
+    this.sessions.set(target.id, { session, fingerprint, allowSsh });
     return session;
   }
 
   async killAll(): Promise<void> {
-    const all = [...this.sessions.values()];
+    const all = [...this.sessions.values()].map((e) => e.session);
     this.sessions.clear();
     await Promise.all(all.map((s) => s.close().catch(() => {})));
   }

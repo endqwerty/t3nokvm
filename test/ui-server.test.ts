@@ -155,4 +155,62 @@ describe("t3nokvm Web KVM & Owner Approval Console", () => {
       startWebUiServer({ targetId: "mac", host: "192.168.1.50", port: 0 }),
     ).rejects.toThrow(/non-loopback/i);
   });
+
+  it("blocks SSH target routes with 403 when allowSsh=false while keeping kill/unkill available", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "t3nokvm-ui-nossh-"));
+    dirs.push(dir);
+    process.env["T3NOKVM_CONFIG_DIR"] = dir;
+    saveConfig(
+      T3NoKVMConfigSchema.parse({
+        defaultTarget: "remote",
+        policyMode: "owner-approved",
+        allowSsh: false,
+        targets: {
+          remote: {
+            id: "remote",
+            mode: "ssh",
+            host: "10.0.0.99",
+            rfbHost: "127.0.0.1",
+            rfbPort: 5900,
+            rfbTunnelOverSsh: true,
+          },
+        },
+      }),
+    );
+
+    const ui = await startWebUiServer({
+      targetId: "remote",
+      host: "127.0.0.1",
+      port: 0,
+      idleCloseMs: 50,
+    });
+    try {
+      const headers = {
+        Authorization: `Bearer ${ui.ownerToken}`,
+        "Content-Type": "application/json",
+      };
+      for (const [method, path] of [
+        ["GET", "/api/status"],
+        ["GET", "/api/stream"],
+        ["GET", "/api/frame"],
+        ["POST", "/api/pointer"],
+        ["POST", "/api/type"],
+        ["POST", "/api/unlock-session"],
+      ] as const) {
+        const res = await fetch(ui.url + path, {
+          method,
+          headers,
+          body: method === "POST" ? JSON.stringify({ x: 1, y: 1, text: "a" }) : undefined,
+        });
+        expect(res.status, `${method} ${path}`).toBe(403);
+      }
+
+      const killRes = await fetch(ui.url + "/api/kill", { method: "POST", headers, body: "{}" });
+      expect(killRes.status).toBe(200);
+      const unkillRes = await fetch(ui.url + "/api/unkill", { method: "POST", headers, body: "{}" });
+      expect(unkillRes.status).toBe(200);
+    } finally {
+      await ui.close();
+    }
+  });
 });

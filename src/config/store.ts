@@ -6,11 +6,12 @@ import {
   mkdirSync,
   readFileSync,
   renameSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import {
   SystemPolicyConfigSchema,
   T3NoKVMConfigSchema,
@@ -22,6 +23,36 @@ import {
 export const SYSTEM_STATE_DIR = "/var/db/t3nokvm";
 export const SYSTEM_POLICY_PATH = "/var/db/t3nokvm/policy.json";
 const DEFAULT_OWNER_AUTH_TOKEN_PATH = "/var/db/t3nokvm/owner-auth.token";
+
+interface CachedConfigEntry {
+  dev: bigint;
+  ino: bigint;
+  size: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+  config: T3NoKVMConfig;
+}
+
+const MAX_CONFIG_CACHE_ENTRIES = 16;
+const configCache = new Map<string, CachedConfigEntry>();
+
+function deepFreeze<T>(value: T): T {
+  if (value && typeof value === "object" && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const v of Object.values(value as Record<string, unknown>)) {
+      deepFreeze(v);
+    }
+  }
+  return value;
+}
+
+export function clearConfigCache(configPath?: string): void {
+  if (configPath) {
+    configCache.delete(resolve(configPath));
+  } else {
+    configCache.clear();
+  }
+}
 
 export function getConfigDir(): string {
   if (process.env["T3NOKVM_CONFIG_DIR"]) {
@@ -212,31 +243,90 @@ export function loadSystemPolicy(policyPath?: string): SystemPolicyConfig | null
   }
 }
 
-export function loadConfig(): T3NoKVMConfig {
-  const path = getConfigPath();
-  const base = existsSync(path)
-    ? T3NoKVMConfigSchema.parse(JSON.parse(readFileSync(path, "utf8")) as unknown)
-    : T3NoKVMConfigSchema.parse({});
+function loadBaseConfig(): T3NoKVMConfig {
+  const path = resolve(getConfigPath());
+  let st: { dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint };
+  try {
+    st = statSync(path, { bigint: true });
+  } catch (err) {
+    configCache.delete(path);
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      return deepFreeze(T3NoKVMConfigSchema.parse({}));
+    }
+    throw err;
+  }
 
+  const cached = configCache.get(path);
+  if (
+    cached &&
+    cached.dev === st.dev &&
+    cached.ino === st.ino &&
+    cached.size === st.size &&
+    cached.mtimeNs === st.mtimeNs &&
+    cached.ctimeNs === st.ctimeNs
+  ) {
+    return cached.config;
+  }
+
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readFileSync(path, "utf8")) as unknown;
+  } catch (err) {
+    configCache.delete(path);
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      return deepFreeze(T3NoKVMConfigSchema.parse({}));
+    }
+    throw new Error(
+      `Failed to parse t3nokvm config at ${path}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  let parsed: T3NoKVMConfig;
+  try {
+    parsed = deepFreeze(T3NoKVMConfigSchema.parse(raw));
+  } catch (err) {
+    configCache.delete(path);
+    throw err;
+  }
+
+  if (configCache.size >= MAX_CONFIG_CACHE_ENTRIES && !configCache.has(path)) {
+    const oldest = configCache.keys().next().value;
+    if (oldest !== undefined) configCache.delete(oldest);
+  }
+  configCache.set(path, {
+    dev: st.dev,
+    ino: st.ino,
+    size: st.size,
+    mtimeNs: st.mtimeNs,
+    ctimeNs: st.ctimeNs,
+    config: parsed,
+  });
+  return parsed;
+}
+
+export function loadConfig(): T3NoKVMConfig {
+  const base = loadBaseConfig();
   const systemPolicy = loadSystemPolicy();
   if (!systemPolicy) {
     return base;
   }
 
-  return T3NoKVMConfigSchema.parse({
-    ...base,
-    policyMode: systemPolicy.policyMode,
-    leasesFile: systemPolicy.leasesFile,
-    ownerKeyFile: systemPolicy.ownerKeyFile,
-    ownerPublicKeyFile: systemPolicy.ownerPublicKeyFile,
-    ownerAuthTokenFile: systemPolicy.ownerAuthTokenFile,
-    systemKillSwitchFile: systemPolicy.systemKillSwitchFile,
-    auditLogFile: systemPolicy.auditLogFile,
-  });
+  return deepFreeze(
+    T3NoKVMConfigSchema.parse({
+      ...base,
+      policyMode: systemPolicy.policyMode,
+      allowSsh: systemPolicy.allowSsh ?? base.allowSsh,
+      leasesFile: systemPolicy.leasesFile,
+      ownerKeyFile: systemPolicy.ownerKeyFile,
+      ownerPublicKeyFile: systemPolicy.ownerPublicKeyFile,
+      ownerAuthTokenFile: systemPolicy.ownerAuthTokenFile,
+      systemKillSwitchFile: systemPolicy.systemKillSwitchFile,
+      auditLogFile: systemPolicy.auditLogFile,
+    }),
+  );
 }
 
 export function saveConfig(config: T3NoKVMConfig): void {
-  const path = getConfigPath();
+  const path = resolve(getConfigPath());
   const dir = dirname(path);
   mkdirSync(dir, { recursive: true });
 
@@ -264,6 +354,7 @@ export function saveConfig(config: T3NoKVMConfig): void {
       chmodSync(tempPath, 0o600);
     }
     renameSync(tempPath, path);
+    configCache.delete(path);
   } catch (err) {
     try {
       unlinkSync(tempPath);

@@ -43,6 +43,9 @@ enum AquaWatchdog {
         var lastPboardRecovery = Date.distantPast
         var wifiFailures = 0
         var lastWifiHeal = Date.distantPast
+        var cachedGateway: String? = nil
+        var cachedGatewayAt = Date.distantPast
+        let gatewayTtlSeconds = 60.0
 
         let queue = DispatchQueue(label: "com.t3nokvm.watchdog.timer")
         let timer = DispatchSource.makeTimerSource(queue: queue)
@@ -76,8 +79,36 @@ enum AquaWatchdog {
 
             // --- 2. Optional Wi-Fi self-heal probe ---
             if enableWifiHeal {
-                let targetHost = detectDefaultGateway() ?? "1.1.1.1"
-                let netOk = probeNetwork(host: targetHost, timeoutSeconds: 0.8)
+                let now = Date()
+                let elapsed = now.timeIntervalSince(cachedGatewayAt)
+                let usedCachedGateway: Bool
+                var targetHost: String
+                if let cached = cachedGateway, elapsed >= 0, elapsed < gatewayTtlSeconds {
+                    targetHost = cached
+                    usedCachedGateway = true
+                } else if let detected = detectDefaultGateway() {
+                    cachedGateway = detected
+                    cachedGatewayAt = now
+                    targetHost = detected
+                    usedCachedGateway = false
+                } else {
+                    cachedGateway = nil
+                    targetHost = "1.1.1.1"
+                    usedCachedGateway = false
+                }
+                var netOk = probeNetwork(host: targetHost, timeoutSeconds: 0.8)
+                if !netOk && usedCachedGateway {
+                    if let refreshed = detectDefaultGateway() {
+                        cachedGateway = refreshed
+                        cachedGatewayAt = Date()
+                        if refreshed != targetHost {
+                            targetHost = refreshed
+                            netOk = probeNetwork(host: targetHost, timeoutSeconds: 0.8)
+                        }
+                    } else {
+                        cachedGateway = nil
+                    }
+                }
                 if netOk {
                     if wifiFailures > 0 {
                         logEvent("wifi_healthy", detail: "Gateway \(targetHost) reachable after \(wifiFailures) miss(es)")
@@ -96,7 +127,15 @@ enum AquaWatchdog {
                         Thread.sleep(forTimeInterval: 2.0)
                         _ = runQuickProcess("/usr/sbin/networksetup", ["-setairportpower", wifiDevice, "on"], timeoutSeconds: 3.0)
                         Thread.sleep(forTimeInterval: 4.0)
-                        let postTarget = detectDefaultGateway() ?? "1.1.1.1"
+                        let postTarget: String
+                        if let refreshed = detectDefaultGateway() {
+                            cachedGateway = refreshed
+                            cachedGatewayAt = Date()
+                            postTarget = refreshed
+                        } else {
+                            cachedGateway = nil
+                            postTarget = "1.1.1.1"
+                        }
                         let postNet = probeNetwork(host: postTarget, timeoutSeconds: 1.5)
                         logEvent(
                             postNet ? "wifi_recovered" : "wifi_heal_waiting",
@@ -269,7 +308,7 @@ enum AquaWatchdog {
 
     private static func logEvent(_ event: String, detail: String) {
         let entry = LogEntry(
-            timestamp: ISO8601DateFormatter().string(from: Date()),
+            timestamp: Date().ISO8601Format(),
             event: event,
             detail: detail
         )

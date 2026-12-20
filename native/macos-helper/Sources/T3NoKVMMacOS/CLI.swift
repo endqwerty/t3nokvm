@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 func flagValue(_ args: [String], _ name: String) -> String? {
@@ -18,18 +19,29 @@ struct T3NoKVMMacOSMain {
     static func main() async {
         let args = Array(CommandLine.arguments.dropFirst())
         guard let cmd = args.first else {
-            fputs("Usage: t3nokvm-macos <screenshot|inspect-prompts|inspect-focus|authorize-owner|click|move|scroll|type|key|virtual-display|watchdog|keychain-status|keychain-unlock|corehid-check>\n", stderr)
+            fputs("Usage: t3nokvm-macos <screenshot|display-size|inspect-prompts|inspect-focus|authorize-owner|click|move|scroll|type|key|virtual-display|watchdog|keychain-status|keychain-unlock|corehid-check>\n", stderr)
             exit(1)
         }
 
         do {
             switch cmd {
             case "screenshot":
-                let payload = try await ScreenCaptureHelper.captureMainDisplayBase64()
+                let maxWidth: Int?
+                if let raw = flagValue(args, "--max-width"), let parsed = Int(raw), parsed > 0 {
+                    maxWidth = parsed
+                } else {
+                    maxWidth = nil
+                }
+                let payload = try await ScreenCaptureHelper.captureMainDisplayBase64(maxWidth: maxWidth)
                 emitJSON(payload)
 
+            case "display-size":
+                let size = CGDisplayBounds(CGMainDisplayID()).size
+                emitJSON(["width": Int(size.width.rounded()), "height": Int(size.height.rounded())])
+
             case "inspect-prompts":
-                let payload = AccessibilityInspector.inspect()
+                let includeButtons = !args.contains("--no-buttons")
+                let payload = AccessibilityInspector.inspect(includeButtons: includeButtons)
                 emitJSON(payload)
 
             case "inspect-focus":

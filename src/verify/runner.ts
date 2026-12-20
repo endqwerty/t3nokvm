@@ -248,7 +248,7 @@ export async function runMacVerificationSuite(
         }
         await new Promise((r) => setTimeout(r, 900));
 
-        const afterInspected = await inspectActivePrompts(exec);
+        const afterInspected = await inspectActivePrompts(exec, { includeButtons: false });
         const stillOpen = afterInspected.prompts.some((p) => p.kind === "security-agent");
         const afterCap = await captureScreenshot(exec, false);
         const diff = pngByteDiffRatio(beforePng, Buffer.from(afterCap.pngBase64, "base64"));

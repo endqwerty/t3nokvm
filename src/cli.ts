@@ -60,7 +60,7 @@ import {
   type Capability,
 } from "./security/policy.js";
 import { inspectTargetSecretWarnings } from "./security/secrets.js";
-import { TargetExecutor } from "./transport/target.js";
+import { evictRfbPool, TargetExecutor } from "./transport/target.js";
 import { startWebUiServer } from "./ui/server.js";
 import { runMacVerificationSuite } from "./verify/runner.js";
 import { VERIFICATION_SCENARIOS } from "./verify/scenarios.js";
@@ -474,6 +474,7 @@ export async function runCli(argv: string[], io: CliRuntimeIo = {}): Promise<voi
   if (cmd === "kill") {
     const reason = flags.get("reason") ?? "Owner invoked `t3nokvm kill`";
     policy.engageKillSwitch(reason);
+    evictRfbPool(undefined, { syncOnly: true });
     const systemEngaged =
       systemKillSwitchFile !== undefined &&
       tryWriteSystemKillSwitchFile(systemKillSwitchFile, reason);
@@ -652,7 +653,7 @@ export async function runCli(argv: string[], io: CliRuntimeIo = {}): Promise<voi
   }
 
   const target = resolveTarget(config, flags.get("target"));
-  const exec = new TargetExecutor(target);
+  const exec = new TargetExecutor(target, { allowSsh: config.allowSsh });
 
   const enforcePolicy = (
     capability: Capability,
@@ -700,7 +701,9 @@ export async function runCli(argv: string[], io: CliRuntimeIo = {}): Promise<voi
       });
       throw new Error(`Policy denied "${action}": ${early.reason}`);
     }
-    const promptCheck = await detectProtectedPrompts(exec);
+    const promptCheck = await detectProtectedPrompts(exec, undefined, {
+      includeButtons: false,
+    });
     const capability: Capability = promptCheck.protectedActive ? "protected-prompt" : "input";
     const fullMetadata = {
       ...metadata,
@@ -927,8 +930,11 @@ export async function runCli(argv: string[], io: CliRuntimeIo = {}): Promise<voi
   }
 
   if (cmd === "unlock-filevault" || cmd === "filevault") {
+    if (!config.allowSsh) {
+      throw new Error("SSH access is disabled by configuration (allowSsh=false).");
+    }
     enforcePolicy("filevault", cmd);
-    const res = await unlockPrebootFileVaultOverSsh(target);
+    const res = await unlockPrebootFileVaultOverSsh(target, { allowSsh: config.allowSsh });
     stdout(JSON.stringify(res, null, 2));
     if (res.state === "failed" || res.state === "unreachable") {
       process.exitCode = 1;

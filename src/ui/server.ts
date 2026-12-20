@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, openSync, readSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import {
   getAuditLogPath,
@@ -20,7 +20,11 @@ import { unlockKeychain } from "../macos/keychain.js";
 import { inspectActivePrompts } from "../macos/prompts.js";
 import { sendWakeOnLan } from "../power/wol.js";
 import { keyNameToKeysym } from "../rfb/keysyms.js";
-import { TargetSessionManager, type StreamFramePayload } from "../runtime/target-session.js";
+import {
+  TargetSessionManager,
+  type StreamFramePayload,
+  type TargetSession,
+} from "../runtime/target-session.js";
 import { AuditLogger } from "../security/audit.js";
 import { OwnerSessionAuth } from "../security/owner-session.js";
 import {
@@ -36,7 +40,9 @@ import { renderHtml } from "./html.js";
 const MAX_JSON_BODY_BYTES = 128 * 1024;
 const MAX_SSE_CLIENTS = 8;
 const MAX_SSE_BACKLOG_BYTES = 4 * 1024 * 1024;
+const AUDIT_TAIL_BYTES = 64 * 1024;
 const KILL_MONITOR_INTERVAL_MS = 500;
+const UI_SESSION_IDLE_MS = 60_000;
 
 const SECURITY_HEADERS: Record<string, string> = {
   "Content-Security-Policy":
@@ -176,8 +182,12 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
 }
 
 interface SseClient {
+  targetId: string;
   res: ServerResponse;
   cleanup: () => void;
+  pendingChunk: string | null;
+  draining: boolean;
+  onDrain: () => void;
 }
 
 function closeSseForKill(client: SseClient): void {
@@ -186,9 +196,7 @@ function closeSseForKill(client: SseClient): void {
   if (res.writableEnded || res.destroyed) return;
   try {
     res.write("event: status\ndata: killed\n\n");
-  } catch {
-    // Ignore write failures when terminating killed streams.
-  }
+  } catch {}
   if (!res.writableEnded) {
     res.end();
   }
@@ -203,11 +211,22 @@ function evictSseClient(client: SseClient): void {
 
 function readRecentAudit(filePath: string, limit = 30): unknown[] {
   if (!existsSync(filePath)) return [];
-  const lines = readFileSync(filePath, "utf8")
-    .split(/\r?\n/)
-    .filter(Boolean)
-    .slice(-limit);
+  const size = statSync(filePath).size;
+  if (size === 0) return [];
+  const readSize = Math.min(size, AUDIT_TAIL_BYTES);
+  const start = size - readSize;
+  const buf = Buffer.alloc(readSize);
+  const fd = openSync(filePath, "r");
+  try {
+    readSync(fd, buf, 0, readSize, start);
+  } finally {
+    closeSync(fd);
+  }
+  const lines = buf.toString("utf8").split(/\r?\n/);
+  if (start > 0) lines.shift();
   return lines
+    .filter(Boolean)
+    .slice(-limit)
     .map((l) => {
       try {
         return JSON.parse(l) as unknown;
@@ -256,6 +275,7 @@ export interface StartUiOptions {
   port?: number;
   ownerToken?: string;
   unsafeAllowNonLoopback?: boolean;
+  idleCloseMs?: number;
 }
 
 export async function startWebUiServer(options: StartUiOptions = {}): Promise<{
@@ -273,8 +293,17 @@ export async function startWebUiServer(options: StartUiOptions = {}): Promise<{
     );
   }
   const port = options.port ?? 4777;
+  const idleCloseMs = options.idleCloseMs ?? UI_SESSION_IDLE_MS;
   const auth = new OwnerSessionAuth(options.ownerToken);
   const sseClients = new Set<SseClient>();
+  const idleTimers = new Map<string, NodeJS.Timeout>();
+  type BroadcasterState = {
+    session: TargetSession;
+    listener: (frame: StreamFramePayload) => void;
+    seq: number;
+    chunk: string;
+  };
+  const frameBroadcasts = new Map<string, BroadcasterState>();
   const allowedHostnames = isLoopbackHost(host)
     ? new Set(["127.0.0.1", "localhost", "::1"])
     : new Set([normalizeHostname(host)]);
@@ -283,7 +312,7 @@ export async function startWebUiServer(options: StartUiOptions = {}): Promise<{
   const getContext = () => {
     const config = loadConfig();
     const target = resolveTarget(config, options.targetId);
-    const exec = new TargetExecutor(target);
+    const exec = new TargetExecutor(target, { allowSsh: config.allowSsh });
     const policy = new PolicyEngine(
       config.policyMode,
       getKillSwitchPath(config),
@@ -295,7 +324,12 @@ export async function startWebUiServer(options: StartUiOptions = {}): Promise<{
       },
     );
     const audit = new AuditLogger(getAuditLogPath(config));
-    return { config, target, exec, policy, audit };
+    const assertSshAllowed = () => {
+      if (!config.allowSsh && target.mode === "ssh") {
+        throw new HttpError(403, "SSH access is disabled by configuration (allowSsh=false).");
+      }
+    };
+    return { config, target, exec, policy, audit, assertSshAllowed };
   };
 
   const sessionManager = new TargetSessionManager({
@@ -307,6 +341,124 @@ export async function startWebUiServer(options: StartUiOptions = {}): Promise<{
       }
     },
   });
+
+  const countClientsForTarget = (targetId: string): number => {
+    let n = 0;
+    for (const c of sseClients) {
+      if (c.targetId === targetId) n += 1;
+    }
+    return n;
+  };
+
+  const clearIdleTimer = (targetId: string) => {
+    const t = idleTimers.get(targetId);
+    if (t) {
+      clearTimeout(t);
+      idleTimers.delete(targetId);
+    }
+  };
+
+  const detachBroadcaster = (targetId: string, expectedSession?: TargetSession) => {
+    const entry = frameBroadcasts.get(targetId);
+    if (!entry) return;
+    if (expectedSession && entry.session !== expectedSession) return;
+    entry.session.off("frame", entry.listener);
+    frameBroadcasts.delete(targetId);
+  };
+
+  const armIdleClose = (targetId: string, session: TargetSession) => {
+    if (countClientsForTarget(targetId) > 0) return;
+    clearIdleTimer(targetId);
+    const t = setTimeout(() => {
+      idleTimers.delete(targetId);
+      if (countClientsForTarget(targetId) === 0) {
+        detachBroadcaster(targetId, session);
+        void session.close().catch(() => {});
+      }
+    }, idleCloseMs);
+    t.unref?.();
+    idleTimers.set(targetId, t);
+  };
+
+  const enqueueSseFrame = (client: SseClient, chunk: string) => {
+    const { res } = client;
+    if (res.writableEnded || res.destroyed) {
+      client.cleanup();
+      return;
+    }
+    if (res.writableLength > MAX_SSE_BACKLOG_BYTES) {
+      evictSseClient(client);
+      return;
+    }
+    if (client.draining || res.writableNeedDrain) {
+      client.pendingChunk = chunk;
+      if (!client.draining) {
+        client.draining = true;
+        res.once("drain", client.onDrain);
+      }
+      return;
+    }
+    try {
+      const ok = res.write(chunk);
+      if (res.writableLength > MAX_SSE_BACKLOG_BYTES) {
+        evictSseClient(client);
+        return;
+      }
+      if (!ok) {
+        client.draining = true;
+        res.once("drain", client.onDrain);
+      }
+    } catch {
+      client.cleanup();
+    }
+  };
+
+  const formatFrameChunk = (
+    targetId: string,
+    session: TargetSession,
+    frame: StreamFramePayload,
+  ): string => {
+    const cached = frameBroadcasts.get(targetId);
+    if (cached && cached.session === session && cached.seq === frame.seq) {
+      return cached.chunk;
+    }
+    const chunk = `event: frame\ndata: ${JSON.stringify(frame)}\n\n`;
+    if (cached && cached.session === session) {
+      cached.seq = frame.seq;
+      cached.chunk = chunk;
+    }
+    return chunk;
+  };
+
+  const ensureBroadcaster = (targetId: string, session: TargetSession) => {
+    const prev = frameBroadcasts.get(targetId);
+    if (prev?.session === session) return;
+    if (prev) {
+      prev.session.off("frame", prev.listener);
+      frameBroadcasts.delete(targetId);
+    }
+    const listener = (frame: StreamFramePayload) => {
+      const current = frameBroadcasts.get(targetId);
+      if (!current || current.session !== session || current.listener !== listener) return;
+      if (countClientsForTarget(targetId) === 0) return;
+      try {
+        if (getContext().policy.isKilled()) {
+          for (const client of [...sseClients]) {
+            if (client.targetId === targetId) closeSseForKill(client);
+          }
+          return;
+        }
+      } catch {}
+      const chunk = formatFrameChunk(targetId, session, frame);
+      for (const client of [...sseClients]) {
+        if (client.targetId === targetId) {
+          enqueueSseFrame(client, chunk);
+        }
+      }
+    };
+    frameBroadcasts.set(targetId, { session, listener, seq: -1, chunk: "" });
+    session.on("frame", listener);
+  };
 
   const isAllowedHost = (hostHeader: string | undefined): boolean => {
     if (typeof hostHeader !== "string") return false;
@@ -333,7 +485,6 @@ export async function startWebUiServer(options: StartUiOptions = {}): Promise<{
       }
       const url = new URL(rawUrl, `http://${formatHostForUrl(host)}:${boundPort}`);
 
-      // Owner token bootstrap: GET /?token=<ownerToken> sets HttpOnly cookie and strips token from URL
       if (req.method === "GET" && url.pathname === "/") {
         const qToken = url.searchParams.get("token");
         if (qToken && auth.verifyToken(qToken)) {
@@ -364,7 +515,6 @@ export async function startWebUiServer(options: StartUiOptions = {}): Promise<{
         return;
       }
 
-      // Every /api/* route strictly requires independent owner authentication
       if (!auth.isAuthorized(req, url)) {
         sendJson(res, 401, {
           error: "Unauthorized: valid owner Bearer token or session cookie required.",
@@ -400,7 +550,7 @@ export async function startWebUiServer(options: StartUiOptions = {}): Promise<{
         }
       }
 
-      const { config, target, exec, policy, audit } = getContext();
+      const { config, target, exec, policy, audit, assertSshAllowed } = getContext();
 
       const rejectIfKilled = (): boolean => {
         if (!policy.isKilled()) return false;
@@ -409,6 +559,7 @@ export async function startWebUiServer(options: StartUiOptions = {}): Promise<{
       };
 
       if (req.method === "GET" && url.pathname === "/api/stream") {
+        assertSshAllowed();
         if (policy.isKilled()) {
           sendJson(res, 423, { error: "Kill switch active. Disengage kill switch to resume stream." });
           return;
@@ -423,75 +574,90 @@ export async function startWebUiServer(options: StartUiOptions = {}): Promise<{
           Connection: "keep-alive",
         });
         res.flushHeaders?.();
-        const session = sessionManager.getOrCreate(target);
+        clearIdleTimer(target.id);
+        const session = sessionManager.getOrCreate(target, { allowSsh: config.allowSsh });
+        ensureBroadcaster(target.id, session);
         let cleaned = false;
         let client: SseClient;
         const cleanup = () => {
           if (cleaned) return;
           cleaned = true;
-          session.off("frame", onFrame);
+          res.off("drain", client.onDrain);
+          client.pendingChunk = null;
           session.off("disconnected", onDisconnected);
           session.off("reconnecting", onReconnecting);
           session.off("reconnected", onReconnected);
           sseClients.delete(client);
+          if (countClientsForTarget(target.id) === 0) {
+            void session.releaseAllInputs().catch(() => {});
+            armIdleClose(target.id, session);
+          }
         };
-        client = { res, cleanup };
-        const isBackpressured = () =>
-          res.writableNeedDrain || res.writableLength > MAX_SSE_BACKLOG_BYTES;
-        const writeEvent = (event: string, data: string) => {
+        const onDrain = () => {
+          client.draining = false;
+          const pending = client.pendingChunk;
+          client.pendingChunk = null;
+          if (pending !== null && !res.writableEnded && !res.destroyed) {
+            enqueueSseFrame(client, pending);
+          }
+        };
+        client = { targetId: target.id, res, cleanup, pendingChunk: null, draining: false, onDrain };
+
+        const writeStatus = (data: string) => {
           if (res.writableEnded || res.destroyed) {
             cleanup();
             return;
           }
-          if (isBackpressured()) {
+          if (res.writableLength > MAX_SSE_BACKLOG_BYTES) {
             evictSseClient(client);
             return;
           }
-          res.write(`event: ${event}\ndata: ${data}\n\n`);
-          if (isBackpressured()) {
-            evictSseClient(client);
+          if (!client.draining && !res.writableNeedDrain) {
+            try {
+              const ok = res.write(`event: status\ndata: ${data}\n\n`);
+              if (!ok) {
+                client.draining = true;
+                res.once("drain", client.onDrain);
+              }
+            } catch {
+              cleanup();
+            }
           }
         };
-        function onFrame(frame: StreamFramePayload): void {
-          if (policy.isKilled()) {
-            closeSseForKill(client);
-            return;
-          }
-          writeEvent("frame", JSON.stringify(frame));
-        }
         function onDisconnected(msg: string): void {
           if (policy.isKilled()) {
             closeSseForKill(client);
             return;
           }
-          writeEvent("status", `disconnected (${msg})`);
+          writeStatus(`disconnected (${msg.replace(/\r?\n/g, " ")})`);
         }
         function onReconnecting(ev: { attempt: number; delayMs: number }): void {
           if (policy.isKilled()) {
             closeSseForKill(client);
             return;
           }
-          writeEvent("status", `reconnecting (attempt #${ev.attempt} in ${Math.round(ev.delayMs / 1000)}s)...`);
+          writeStatus(`reconnecting (attempt #${ev.attempt} in ${Math.round(ev.delayMs / 1000)}s)...`);
         }
         function onReconnected(): void {
           if (policy.isKilled()) {
             closeSseForKill(client);
             return;
           }
-          writeEvent("status", "reconnected");
+          writeStatus("reconnected");
         }
 
         sseClients.add(client);
         res.on("close", cleanup);
         res.on("error", cleanup);
         req.on("close", cleanup);
-        session.on("frame", onFrame);
         session.on("disconnected", onDisconnected);
         session.on("reconnecting", onReconnecting);
         session.on("reconnected", onReconnected);
 
         const cached = session.getLastFrame();
-        if (cached) onFrame(cached);
+        if (cached) {
+          enqueueSseFrame(client, formatFrameChunk(target.id, session, cached));
+        }
         if (!cleaned) {
           void session.ensureConnected().catch((err) => {
             if (!cleaned) {
@@ -503,10 +669,14 @@ export async function startWebUiServer(options: StartUiOptions = {}): Promise<{
       }
 
       if (req.method === "GET" && url.pathname === "/api/status") {
-        const session = sessionManager.getOrCreate(target);
+        assertSshAllowed();
+        const session = sessionManager.getOrCreate(target, { allowSsh: config.allowSsh });
         const [health, prompts] = await Promise.all([
           inspectMacHealth(exec).catch((e) => ({ error: String(e) })),
-          inspectActivePrompts(exec).catch(() => ({ hasProtectedPrompt: false, prompts: [] })),
+          inspectActivePrompts(exec, { includeButtons: false }).catch(() => ({
+            hasProtectedPrompt: false,
+            prompts: [],
+          })),
         ]);
         sendJson(res, 200, {
           target: target.id,
@@ -522,17 +692,23 @@ export async function startWebUiServer(options: StartUiOptions = {}): Promise<{
       }
 
       if (req.method === "GET" && url.pathname === "/api/frame") {
+        assertSshAllowed();
         if (policy.isKilled()) {
           sendJson(res, 423, { error: "Kill switch active." });
           return;
         }
-        const session = sessionManager.getOrCreate(target);
-        const frame = await session.snapshotNow();
+        const session = sessionManager.getOrCreate(target, { allowSsh: config.allowSsh });
+        clearIdleTimer(target.id);
+        let frame: StreamFramePayload;
+        try {
+          frame = await session.snapshotNow();
+        } finally {
+          armIdleClose(target.id, session);
+        }
         sendJson(res, 200, frame);
         return;
       }
 
-      // Owner-authenticated kill/unkill/grant/revoke routes
       if (req.method === "POST" && url.pathname === "/api/grant") {
         if (policy.isKilled()) {
           audit.record({
@@ -617,6 +793,11 @@ export async function startWebUiServer(options: StartUiOptions = {}): Promise<{
         } catch (err) {
           revokeError = err instanceof Error ? err.message : String(err);
         }
+        for (const t of idleTimers.values()) clearTimeout(t);
+        idleTimers.clear();
+        for (const targetId of [...frameBroadcasts.keys()]) {
+          detachBroadcaster(targetId);
+        }
         try {
           await sessionManager.killAll();
         } finally {
@@ -671,69 +852,105 @@ export async function startWebUiServer(options: StartUiOptions = {}): Promise<{
         return;
       }
 
-      // Block all mutating/control actions immediately if kill switch is active
       if (rejectIfKilled()) return;
 
       if (req.method === "POST" && url.pathname === "/api/pointer") {
+        assertSshAllowed();
         const body = await readJsonBody(req);
         if (rejectIfKilled()) return;
-        const session = sessionManager.getOrCreate(target);
-        await session.pointer(Number(body["x"] ?? 0), Number(body["y"] ?? 0), Number(body["mask"] ?? 0));
+        const session = sessionManager.getOrCreate(target, { allowSsh: config.allowSsh });
+        clearIdleTimer(target.id);
+        try {
+          await session.pointer(Number(body["x"] ?? 0), Number(body["y"] ?? 0), Number(body["mask"] ?? 0));
+        } finally {
+          armIdleClose(target.id, session);
+        }
         sendJson(res, 200, { ok: true });
         return;
       }
 
       if (req.method === "POST" && url.pathname === "/api/scroll") {
+        assertSshAllowed();
         const body = await readJsonBody(req);
         if (rejectIfKilled()) return;
-        const session = sessionManager.getOrCreate(target);
-        await session.scroll(Number(body["x"] ?? 0), Number(body["y"] ?? 0), Number(body["deltaY"] ?? 0));
+        const session = sessionManager.getOrCreate(target, { allowSsh: config.allowSsh });
+        clearIdleTimer(target.id);
+        try {
+          await session.scroll(Number(body["x"] ?? 0), Number(body["y"] ?? 0), Number(body["deltaY"] ?? 0));
+        } finally {
+          armIdleClose(target.id, session);
+        }
         sendJson(res, 200, { ok: true });
         return;
       }
 
       if (req.method === "POST" && url.pathname === "/api/key-raw") {
+        assertSshAllowed();
         const body = await readJsonBody(req);
         if (rejectIfKilled()) return;
         const ks = browserKeyToKeysym(String(body["key"] ?? ""));
         if (ks !== null) {
-          const session = sessionManager.getOrCreate(target);
-          await session.keyEvent(ks, Boolean(body["down"]));
+          const session = sessionManager.getOrCreate(target, { allowSsh: config.allowSsh });
+          clearIdleTimer(target.id);
+          try {
+            await session.keyEvent(ks, Boolean(body["down"]));
+          } finally {
+            armIdleClose(target.id, session);
+          }
         }
         sendJson(res, 200, { ok: true });
         return;
       }
 
       if (req.method === "POST" && url.pathname === "/api/release-inputs") {
-        const session = sessionManager.getOrCreate(target);
-        await session.releaseAllInputs();
+        assertSshAllowed();
+        const session = sessionManager.getOrCreate(target, { allowSsh: config.allowSsh });
+        clearIdleTimer(target.id);
+        try {
+          await session.releaseAllInputs();
+        } finally {
+          armIdleClose(target.id, session);
+        }
         sendJson(res, 200, { ok: true, message: "Released held keys and mouse buttons." });
         return;
       }
 
       if (req.method === "POST" && url.pathname === "/api/type") {
+        assertSshAllowed();
         const body = await readJsonBody(req);
         if (rejectIfKilled()) return;
         const text = String(body["text"] ?? "");
-        const session = sessionManager.getOrCreate(target);
+        const session = sessionManager.getOrCreate(target, { allowSsh: config.allowSsh });
         audit.record({ actor: "owner-ui", target: target.id, action: "ui_type", capability: "input", decision: "allow", metadata: { length: text.length } });
-        await session.typeText(text);
-        if (body["pressEnter"]) await session.pressShortcut("return");
+        clearIdleTimer(target.id);
+        try {
+          await session.typeText(text);
+          if (body["pressEnter"]) await session.pressShortcut("return");
+        } finally {
+          armIdleClose(target.id, session);
+        }
         sendJson(res, 200, { ok: true, message: `Typed ${text.length} chars` });
         return;
       }
 
       if (req.method === "POST" && url.pathname === "/api/key") {
+        assertSshAllowed();
         const body = await readJsonBody(req);
         if (rejectIfKilled()) return;
         const shortcut = String(body["shortcut"] ?? "return");
-        const session = sessionManager.getOrCreate(target);
-        await session.pressShortcut(shortcut);
+        const session = sessionManager.getOrCreate(target, { allowSsh: config.allowSsh });
+        clearIdleTimer(target.id);
+        try {
+          await session.pressShortcut(shortcut);
+        } finally {
+          armIdleClose(target.id, session);
+        }
         sendJson(res, 200, { ok: true, message: `Sent ${shortcut}` });
         return;
       }
 
       if (req.method === "POST" && url.pathname === "/api/unlock-session") {
+        assertSshAllowed();
         audit.record({ actor: "owner-ui", target: target.id, action: "ui_unlock_session", capability: "unlock-session", decision: "allow" });
         const out = await performBrokeredUnlock(exec, { wakeDisplay: false, backend: "rfb", requireProtectedTarget: true });
         sendJson(res, 200, { ok: true, message: out.details });
@@ -741,18 +958,21 @@ export async function startWebUiServer(options: StartUiOptions = {}): Promise<{
       }
 
       if (req.method === "POST" && url.pathname === "/api/recover-pboard") {
+        assertSshAllowed();
         const out = await recoverMacServices(exec, { restartPboard: true });
         sendJson(res, 200, { ok: out.warnings.length === 0, message: [...out.recovered, ...out.warnings].join("; ") });
         return;
       }
 
       if (req.method === "POST" && url.pathname === "/api/unlock-keychain") {
+        assertSshAllowed();
         const out = await unlockKeychain(exec);
         sendJson(res, 200, { ok: out.unlocked, message: out.message });
         return;
       }
 
       if (req.method === "POST" && url.pathname === "/api/clipboard/pull") {
+        assertSshAllowed();
         const out = await pullMacClipboard(exec);
         audit.record({ actor: "owner-ui", target: target.id, action: "ui_clipboard_pull", capability: "clipboard", decision: "allow", metadata: { length: out.text.length } });
         sendJson(res, 200, { ok: true, text: out.text, message: `Pulled ${out.text.length} chars from Mac clipboard` });
@@ -760,6 +980,7 @@ export async function startWebUiServer(options: StartUiOptions = {}): Promise<{
       }
 
       if (req.method === "POST" && url.pathname === "/api/clipboard/push") {
+        assertSshAllowed();
         const body = await readJsonBody(req);
         if (rejectIfKilled()) return;
         const text = String(body["text"] ?? "");
@@ -770,6 +991,7 @@ export async function startWebUiServer(options: StartUiOptions = {}): Promise<{
       }
 
       if (req.method === "POST" && url.pathname === "/api/virtual-display") {
+        assertSshAllowed();
         const body = await readJsonBody(req);
         if (rejectIfKilled()) return;
         const action = body["action"] === "stop" ? "stop" : "start";
@@ -797,6 +1019,12 @@ export async function startWebUiServer(options: StartUiOptions = {}): Promise<{
 
       sendJson(res, 404, { error: "Not found" });
     } catch (err) {
+      if (res.headersSent || res.writableEnded || res.destroyed) {
+        try {
+          res.end();
+        } catch {}
+        return;
+      }
       if (err instanceof HttpError) {
         sendJson(res, err.status, { error: err.message });
         return;
@@ -819,6 +1047,11 @@ export async function startWebUiServer(options: StartUiOptions = {}): Promise<{
       try {
         const { policy } = getContext();
         if (!policy.isKilled()) return;
+        for (const t of idleTimers.values()) clearTimeout(t);
+        idleTimers.clear();
+        for (const targetId of [...frameBroadcasts.keys()]) {
+          detachBroadcaster(targetId);
+        }
         for (const client of [...sseClients]) {
           closeSseForKill(client);
         }
@@ -838,6 +1071,11 @@ export async function startWebUiServer(options: StartUiOptions = {}): Promise<{
     ownerToken: auth.token,
     close: async () => {
       clearInterval(killMonitor);
+      for (const t of idleTimers.values()) clearTimeout(t);
+      idleTimers.clear();
+      for (const targetId of [...frameBroadcasts.keys()]) {
+        detachBroadcaster(targetId);
+      }
       for (const client of [...sseClients]) {
         client.cleanup();
         if (!client.res.writableEnded) {

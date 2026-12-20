@@ -17,6 +17,7 @@ let package = Package(
                 .linkedFramework("AppKit"),
                 .linkedFramework("ApplicationServices"),
                 .linkedFramework("CoreGraphics"),
+                .linkedFramework("IOKit"),
                 .linkedFramework("LocalAuthentication"),
                 .linkedFramework("ScreenCaptureKit"),
                 .linkedFramework("Security"),

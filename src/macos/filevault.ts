@@ -1,7 +1,25 @@
 import type { TargetConfig } from "../config/schema.js";
 import { resolveSecret } from "../security/secrets.js";
 import { buildSshBaseArgs, runCommand } from "../transport/ssh.js";
-import { TargetExecutor } from "../transport/target.js";
+import { TargetExecutor, targetConnectionFingerprint } from "../transport/target.js";
+
+interface FileVaultCapCacheEntry {
+  architecture: string;
+  macosMajorVersion: number;
+  supportsAuthRestart: boolean;
+  prebootSshSupported: boolean;
+  lastEnabled: boolean;
+  expiresAt: number;
+}
+
+const FILEVAULT_CAP_TTL_MS = 5 * 60_000;
+const MAX_FILEVAULT_CACHE_ENTRIES = 64;
+const FILEVAULT_STATUS_RE = /FileVault is (On|Off)/i;
+const fileVaultCapCache = new Map<string, FileVaultCapCacheEntry>();
+
+export function invalidateFileVaultCache(): void {
+  fileVaultCapCache.clear();
+}
 
 export interface FileVaultStatus {
   enabled: boolean;
@@ -12,40 +30,80 @@ export interface FileVaultStatus {
   rawStatus: string;
 }
 
-export async function getFileVaultStatus(exec: TargetExecutor): Promise<FileVaultStatus> {
+export async function getFileVaultStatus(
+  exec: TargetExecutor,
+  opts: { bypassCache?: boolean } = {},
+): Promise<FileVaultStatus> {
+  const fp = targetConnectionFingerprint(exec.target);
+  const now = Date.now();
+  const cached = !opts.bypassCache ? fileVaultCapCache.get(fp) : undefined;
+  const useCached = Boolean(cached && cached.expiresAt > now);
+
+  const parseKv = (stdout: string) =>
+    Object.fromEntries(
+      stdout
+        .split(/\r?\n/)
+        .map((l) => {
+          const idx = l.indexOf("=");
+          return idx > 0 ? [l.slice(0, idx), l.slice(idx + 1)] : null;
+        })
+        .filter((x): x is [string, string] => x !== null),
+    );
+
+  if (useCached) {
+    const fastRes = await exec.execShell(
+      'FV_RAW=$(fdesetup status 2>&1); FV_RC=$?; FV_FLAT=$(printf "%s" "$FV_RAW" | tr "\\r\\n" "  "); echo "FV_RC=$FV_RC"; echo "FV=$FV_FLAT"',
+    );
+    const lines = parseKv(fastRes.stdout);
+    const fvRc = lines["FV_RC"] ?? "";
+    const rawStatus = lines["FV"] ?? "";
+    const enabled = /FileVault is On/i.test(rawStatus);
+    if (
+      fastRes.exitCode === 0 &&
+      fvRc === "0" &&
+      FILEVAULT_STATUS_RE.test(rawStatus) &&
+      enabled === cached!.lastEnabled
+    ) {
+      return {
+        enabled,
+        supportsAuthRestart: cached!.supportsAuthRestart,
+        prebootSshSupported: cached!.prebootSshSupported,
+        macosMajorVersion: cached!.macosMajorVersion,
+        architecture: cached!.architecture,
+        rawStatus,
+      };
+    }
+    fileVaultCapCache.delete(fp);
+  }
+
   const res = await exec.execShell(
     [
       'echo "ARCH=$(uname -m)"',
-      'echo "VER=$(sw_vers -productVersion 2>/dev/null || echo unknown)"',
-      'echo "FV=$(fdesetup status 2>&1 || true)"',
+      'VER=$(sw_vers -productVersion 2>/dev/null || echo unknown); echo "VER=$VER"',
+      'FV_RAW=$(fdesetup status 2>&1); FV_RC=$?; FV_FLAT=$(printf "%s" "$FV_RAW" | tr "\\r\\n" "  "); echo "FV_RC=$FV_RC"; echo "FV=$FV_FLAT"',
       'if fdesetup supportsauthrestart 2>/dev/null | grep -qi "true"; then echo "AUTH_RESTART=true"; else echo "AUTH_RESTART=false"; fi',
-      'echo "PREBOOT_MAN=$(man -w apple_ssh_and_filevault 2>/dev/null || true)"',
+      'ARCH=$(uname -m); MAJOR=${VER%%.*}; NEED_MAN=false; case "$MAJOR" in ""|*[!0-9]*) NEED_MAN=true ;; *) [ "$MAJOR" -lt 26 ] && NEED_MAN=true ;; esac; if [ "$ARCH" = "arm64" ] && [ "$NEED_MAN" = "true" ]; then echo "PREBOOT_MAN=$(man -w apple_ssh_and_filevault 2>/dev/null || true)"; else echo "PREBOOT_MAN="; fi',
     ].join("; "),
   );
 
   if (res.exitCode !== 0) {
+    fileVaultCapCache.delete(fp);
     throw new Error(
       `Failed to query FileVault status on target "${exec.target.id}" (exit ${res.exitCode}): ${res.stderr.trim() || "no stderr"}`,
     );
   }
 
-  const lines = Object.fromEntries(
-    res.stdout
-      .split(/\r?\n/)
-      .map((l) => {
-        const idx = l.indexOf("=");
-        return idx > 0 ? [l.slice(0, idx), l.slice(idx + 1)] : null;
-      })
-      .filter((x): x is [string, string] => x !== null),
-  );
+  const lines = parseKv(res.stdout);
 
   const ver = lines["VER"] ?? "";
   const major = Number.parseInt(ver.split(".")[0] ?? "", 10);
   const arch = lines["ARCH"] ?? "unknown";
+  const fvRc = lines["FV_RC"] ?? "";
   const rawStatus = lines["FV"] ?? "";
   const enabled = /FileVault is On/i.test(rawStatus);
   const disabled = /FileVault is Off/i.test(rawStatus);
   if (!enabled && !disabled) {
+    fileVaultCapCache.delete(fp);
     throw new Error(
       `Unable to determine FileVault status on target "${exec.target.id}" from fdesetup output: ${rawStatus.trim().slice(0, 200) || "(empty)"}`,
     );
@@ -55,6 +113,28 @@ export async function getFileVaultStatus(exec: TargetExecutor): Promise<FileVaul
   const prebootSshSupported =
     arch === "arm64" &&
     ((!Number.isNaN(major) && major >= 26) || Boolean(lines["PREBOOT_MAN"]));
+
+  if (
+    arch !== "unknown" &&
+    !Number.isNaN(major) &&
+    fvRc === "0" &&
+    FILEVAULT_STATUS_RE.test(rawStatus)
+  ) {
+    if (fileVaultCapCache.size >= MAX_FILEVAULT_CACHE_ENTRIES && !fileVaultCapCache.has(fp)) {
+      const oldest = fileVaultCapCache.keys().next().value;
+      if (oldest !== undefined) fileVaultCapCache.delete(oldest);
+    }
+    fileVaultCapCache.set(fp, {
+      architecture: arch,
+      macosMajorVersion: major,
+      supportsAuthRestart,
+      prebootSshSupported,
+      lastEnabled: enabled,
+      expiresAt: Date.now() + FILEVAULT_CAP_TTL_MS,
+    });
+  } else {
+    fileVaultCapCache.delete(fp);
+  }
 
   return {
     enabled,
@@ -83,7 +163,7 @@ export async function triggerAuthenticatedReboot(
 
   let fvStatus: FileVaultStatus;
   try {
-    fvStatus = await getFileVaultStatus(exec);
+    fvStatus = await getFileVaultStatus(exec, { bypassCache: true });
   } catch (err) {
     return {
       ok: false,
@@ -149,7 +229,11 @@ export interface PrebootUnlockResult {
  */
 export async function unlockPrebootFileVaultOverSsh(
   target: TargetConfig,
+  opts: { allowSsh?: boolean } = {},
 ): Promise<PrebootUnlockResult> {
+  if (opts.allowSsh === false) {
+    throw new Error("SSH access is disabled by configuration (allowSsh=false).");
+  }
   if (target.mode !== "ssh") {
     return {
       state: "already-booted",
@@ -210,7 +294,7 @@ export async function unlockPrebootFileVaultOverSsh(
     "    termios.tcsetattr(slave, termios.TCSANOW, attrs)",
     "except Exception:",
     "    pass",
-    "cmd = ['ssh', '-tt', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=10', '-p', sys.argv[1], '--', sys.argv[2]]",
+    "cmd = ['ssh', '-tt', '-o', 'ControlMaster=no', '-o', 'ControlPath=none', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=10', '-p', sys.argv[1], '--', sys.argv[2]]",
     "proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, close_fds=True, start_new_session=True)",
     "os.close(slave)",
     "buf = b''",

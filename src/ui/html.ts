@@ -459,6 +459,8 @@ export function renderHtml(targetId: string): string {
     const toast = byId('toast');
     let frameWidth = 0;
     let frameHeight = 0;
+    let fbWidth = 0;
+    let fbHeight = 0;
     let killed = false;
     let pointerMask = 0;
     let lastMoveSent = 0;
@@ -520,9 +522,14 @@ export function renderHtml(targetId: string): string {
         const f = JSON.parse(ev.data);
         frameWidth = f.width;
         frameHeight = f.height;
+        fbWidth = f.framebufferWidth || f.width;
+        fbHeight = f.framebufferHeight || f.height;
         img.src = 'data:image/png;base64,' + f.pngBase64;
         if (!wrap.hasAttribute('tabindex')) wrap.tabIndex = 0;
-        showStream(f.width + '×' + f.height + ' · live', true);
+        const dimLabel = fbWidth !== f.width || fbHeight !== f.height
+          ? fbWidth + '×' + fbHeight + ' (view ' + f.width + '×' + f.height + ')'
+          : f.width + '×' + f.height;
+        showStream(dimLabel + ' · live', true);
       });
       stream.addEventListener('status', (ev) => {
         if (ev.data === 'killed') setKilled(true);
@@ -544,7 +551,7 @@ export function renderHtml(targetId: string): string {
         wrap.blur();
         wrap.removeAttribute('tabindex');
         img.removeAttribute('src');
-        frameWidth = frameHeight = pointerMask = 0;
+        frameWidth = frameHeight = fbWidth = fbHeight = pointerMask = 0;
         showStream('Kill switch active');
         expiries = [];
         renderLeases();
@@ -556,9 +563,12 @@ export function renderHtml(targetId: string): string {
 
     function toCoords(ev) {
       const rect = img.getBoundingClientRect();
+      const targetW = fbWidth || frameWidth;
+      const targetH = fbHeight || frameHeight;
+      if (!rect.width || !rect.height || !targetW || !targetH) return { x: 0, y: 0 };
       return {
-        x: Math.max(0, Math.round(((ev.clientX - rect.left) / rect.width) * frameWidth)),
-        y: Math.max(0, Math.round(((ev.clientY - rect.top) / rect.height) * frameHeight)),
+        x: Math.max(0, Math.min(targetW - 1, Math.round(((ev.clientX - rect.left) / rect.width) * targetW))),
+        y: Math.max(0, Math.min(targetH - 1, Math.round(((ev.clientY - rect.top) / rect.height) * targetH))),
       };
     }
 
