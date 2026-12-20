@@ -46,12 +46,14 @@ describe("PolicyEngine and AuditLogger", () => {
     expect(policy.evaluate("protected-prompt", "mac").allowed).toBe(true);
   });
 
-  it("allows standard input in standard mode while gating elevated capabilities", () => {
+  it("allows standard input in standard mode while gating elevated and service capabilities", () => {
     const dir = makeTempDir();
     const policy = new PolicyEngine("standard", join(dir, "KILL"), join(dir, "leases.json"));
 
+    expect(policy.evaluate("observe", "mac").allowed).toBe(true);
     expect(policy.evaluate("input", "mac").allowed).toBe(true);
-    expect(policy.evaluate("service-recovery", "mac").allowed).toBe(true);
+    expect(policy.evaluate("service-recovery", "mac").allowed).toBe(false);
+    expect(policy.evaluate("virtual-display", "mac").allowed).toBe(false);
     expect(policy.evaluate("keychain", "mac").allowed).toBe(false);
     expect(policy.evaluate("protected-prompt", "mac").allowed).toBe(false);
   });

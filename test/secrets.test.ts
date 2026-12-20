@@ -20,7 +20,7 @@ describe("Zero-exposure secret broker", () => {
     const dir = mkdtempSync(join(tmpdir(), "t3nokvm-sec-"));
     dirs.push(dir);
     const p = join(dir, "pw.txt");
-    writeFileSync(p, "file-pass-99\r\n");
+    writeFileSync(p, "file-pass-99\r\n", { mode: 0o600 });
     expect(resolveSecret({ source: "file", path: p }, "test")).toBe("file-pass-99");
   });
 

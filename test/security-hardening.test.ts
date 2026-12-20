@@ -388,6 +388,11 @@ describe("Security Hardening Audit Regressions", () => {
     writeFileSync(keyFile, secretKey + "\n", { mode: 0o600 });
     process.env["T3NOKVM_OWNER_KEY_FILE"] = keyFile;
 
+    const authTokenFile = join(dir, "owner-auth.token");
+    const ownerAuthToken = randomBytes(32).toString("hex");
+    writeFileSync(authTokenFile, ownerAuthToken + "\n", { mode: 0o600 });
+    process.env["T3NOKVM_OWNER_AUTH_TOKEN_FILE"] = authTokenFile;
+
     // init writes sshHostKeyStrict=true and avoids env secret ref by default
     await runCli(["init", "--target", "mac", "--host", "192.168.1.25", "--user", "omar"], {
       platform: "linux",
@@ -445,12 +450,24 @@ describe("Security Hardening Audit Regressions", () => {
       }),
     ).rejects.toThrow(/exceeds maximum allowed TTL of 60/i);
 
-    // Non-TTY `grant` with VALID matching T3NOKVM_OWNER_AUTH_TOKEN succeeds
+    // Passing the signing key as T3NOKVM_OWNER_AUTH_TOKEN MUST fail (dedicated auth token required)
+    await expect(
+      runCli(["grant", "--target", "mac", "--cap", "protected-prompt", "--minutes", "15"], {
+        stdinIsTTY: false,
+        stdoutIsTTY: false,
+        env: { T3NOKVM_OWNER_AUTH_TOKEN: secretKey },
+        platform: "linux",
+        stdout: () => {},
+        stderr: () => {},
+      }),
+    ).rejects.toThrow(/non-interactive/i);
+
+    // Non-TTY `grant` with VALID matching dedicated T3NOKVM_OWNER_AUTH_TOKEN succeeds
     const grantOut: string[] = [];
     await runCli(["grant", "--target", "mac", "--cap", "protected-prompt", "--minutes", "15"], {
       stdinIsTTY: false,
       stdoutIsTTY: false,
-      env: { T3NOKVM_OWNER_AUTH_TOKEN: secretKey },
+      env: { T3NOKVM_OWNER_AUTH_TOKEN: ownerAuthToken },
       platform: "linux",
       stdout: (l) => grantOut.push(l),
       stderr: () => {},
@@ -470,7 +487,7 @@ describe("Security Hardening Audit Regressions", () => {
       }),
     ).rejects.toThrow(/non-interactive/i);
 
-    // macOS biometric gate blocks when authorize-owner returns false (unless --skip-biometric)
+    // macOS biometric gate blocks when authorize-owner returns false and passes when true
     const fakeHelper = join(dir, "fake-helper");
     writeFileSync(fakeHelper, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
     expect(() =>
@@ -481,7 +498,6 @@ describe("Security Hardening Audit Regressions", () => {
         env: {},
         platform: "darwin",
         macosHelperPath: fakeHelper,
-        skipBiometric: false,
         reason: "test",
         runBiometricAuth: () => false,
       }),
@@ -495,9 +511,8 @@ describe("Security Hardening Audit Regressions", () => {
         env: {},
         platform: "darwin",
         macosHelperPath: fakeHelper,
-        skipBiometric: true,
         reason: "test",
-        runBiometricAuth: () => false,
+        runBiometricAuth: () => true,
       }),
     ).not.toThrow();
 
@@ -587,13 +602,23 @@ describe("Security Hardening Audit Regressions", () => {
     expect(agentVerifier.verifyLeasesIntegrity().valid).toBe(false);
     expect(agentVerifier.evaluate("protected-prompt", "mac").allowed).toBe(false);
 
-    // Forging with an attacker's own Ed25519 keypair MUST fail closed
+    // Refusing to overwrite a tampered leases.json preserves tamper evidence
+    expect(() =>
+      ownerEngine.grantLease({
+        capabilities: ["protected-prompt"],
+        target: "mac",
+        durationSeconds: 300,
+      }),
+    ).toThrow(/failed integrity verification/i);
+
+    // Forging with an attacker's own Ed25519 keypair in a fresh file MUST still fail closed against owner.pub
     const attackerKeys = generateKeyPairSync("ed25519", {
       privateKeyEncoding: { type: "pkcs8", format: "pem" },
       publicKeyEncoding: { type: "spki", format: "pem" },
     });
     const attackerPrivPath = join(dir, "attacker.key");
     writeFileSync(attackerPrivPath, attackerKeys.privateKey, { mode: 0o600 });
+    rmSync(leasesFile, { force: true });
     const attackerEngine = new PolicyEngine("owner-approved", killFile, leasesFile, {
       ownerKeyFile: attackerPrivPath,
     });
