@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  node:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-15]
+        node-version: [20, 22]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+
+  macos-swift-helper:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build nokvm-macos Swift helper
+        working-directory: native/macos-helper
+        run: swift build -c release
+      - name: Smoke test nokvm-macos CLI
+        working-directory: native/macos-helper
+        run: .build/release/nokvm-macos corehid-check
