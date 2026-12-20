@@ -11,12 +11,12 @@ You keep SIP and FileVault enabled, install zero third-party kernel drivers, and
 ## What you get
 
 - **Clicks protected macOS prompts.** Uses native Apple Screen Sharing (`screensharingd`, RFB Security Type 30 DH + AES-128-ECB) over SSH tunnels to click TCC, Keychain, `SecurityAgent`, and Privacy & Security prompts where `CGEventPost` gets blocked.
-- **Zero-exposure password brokering.** Passwords stay in your local broker (`env`, `file`, Keychain, or 1Password). Agents call `mac_unlock_session` or `mac_keychain_unlock` without ever seeing credentials, and a built-in safety guard refuses to type unless Lock Screen or a system auth prompt is active.
+- **Zero-exposure password brokering.** Passwords stay in your local broker (macOS `keychain`, `0600` `file`, or 1Password; `env` is discouraged and warned by `doctor`). Agents call `mac_unlock_session` or `mac_keychain_unlock` without ever seeing credentials, `mac_keychain_unlock` strictly requires zero-argv stdin `t3nokvm-macos` (no `security -p`), and `mac_unlock_session` requires either Lock Screen or AX focus verification (`ownedByProtectedAuth && isSecureTextField`).
 - **Persistent streaming Web KVM.** Keeps one SSH tunnel and incremental RFB stream open with sub-millisecond queued input, drag/right-click/scroll, direct keyboard capture, and automatic modifier release on blur or disconnect.
 - **Immune to hung `pboard` clipboard daemons.** RFB control is decoupled from clipboard sync, and a reversible Aqua `launchd` watchdog detects and restarts a frozen `pboard` in under 2 seconds (plus optional Wi-Fi self-heal and exponential-backoff auto-reconnect).
 - **Disconnect without re-locking.** Disables `RestoreMachineState`, hardens `login.keychain-db`, and bundles a Swift `CGVirtualDisplay` helper for persistent 4K HiDPI headless displays (no HDMI dummy plug).
 - **FileVault, power, and wake.** Supports `fdesetup authrestart` for planned reboots (macOS 13+), native Apple Silicon pre-boot SSH unlock (macOS 26 Tahoe+), Wake-on-LAN, and optional smart-plug power-cycle adapters (Shelly Gen2, Tasmota, Home Assistant).
-- **Owner-authorized by default.** Requires time-boxed local leases (`t3nokvm grant`), authenticates the web console with an ephemeral owner token, logs every action to a secret-redacted JSONL audit trail, and ships an instant `KILL SWITCH`.
+- **Owner-authorized by default.** Server-side fail-closed prompt inspection escalates all input actions when a protected prompt is active or inspection is unavailable. Scoped time-boxed leases (max 60m, no wildcard `all`) require interactive TTY + macOS Touch ID (`t3nokvm-macos authorize-owner`), the Web KVM binds to loopback-only by default, and an optional root-owned `/var/db/t3nokvm` boundary adds HMAC-SHA256 signed leases and an unprivileged-tamper-proof system `KILL` switch.
 
 ## Verified live on macOS 15.7.4 Sequoia (SIP + FileVault ON)
 
@@ -35,6 +35,14 @@ Tested on an Apple Silicon M4 MacBook Air (`Mac16,12`) controlled remotely from 
 | Persistent incremental RFB streaming (`TargetSession`) | N/A | **PASS** |
 
 See [docs/PROMPT_MATRIX.md](docs/PROMPT_MATRIX.md) for full empirical notes and timings.
+
+## Trust Boundary & Threat Model
+
+`t3nokvm` is explicit about OS privilege boundaries (full breakdown in [SECURITY.md](SECURITY.md) and [docs/SECURITY.md](docs/SECURITY.md)):
+
+- **Same-user mode (default quick start):** Protects against accidental or prompt-injected MCP tool misuse (fail-closed prompt escalation, AX focus verification before typing passwords, zero-argv Keychain unlock, RFB Type 30 anti-downgrade, strict SSH host keys, loopback-only Web KVM). Honest limit: an agent with arbitrary shell access under the same OS UID shares that user's file permissions.
+- **Separated owner boundary (recommended for autonomous agents):** Run `sudo ./scripts/install-owner-boundary.sh` to create root-owned `/var/db/t3nokvm` with HMAC-SHA256 signed `leases.json`, `0400` `owner.key`, and root-owned `/var/db/t3nokvm/KILL`, run the agent under a separate unprivileged OS user, and gate `grant` / `unkill` with TTY + macOS Touch ID (`t3nokvm-macos authorize-owner`). Tampered or unsigned leases fail closed.
+- **Physical out-of-band hardware KVM:** Still needed if you require isolation independent of the target Mac's OS and network stack (dead Wi-Fi/Ethernet, Recovery Mode `1TR`, or cold-boot FileVault on macOS 15 or older).
 
 ## Honest limits vs. a $100 USB-C hardware KVM
 

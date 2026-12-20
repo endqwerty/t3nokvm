@@ -3,6 +3,7 @@ import { createServer, type Server, type Socket } from "node:net";
 import { deflateSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
 import { bigIntToFixedBytes, bytesToBigInt, modPow } from "../src/rfb/auth-apple-dh.js";
+import { computeVncDesResponse } from "../src/rfb/auth-vnc-des.js";
 import { RfbClient } from "../src/rfb/client.js";
 
 const TEST_PRIME_HEX =
@@ -242,5 +243,116 @@ describe("RfbClient integration against mock Apple RFB 003.889 server", () => {
       }),
     ).rejects.toThrow(/authentication failed/i);
     client.close();
+  });
+
+  it("refuses RFB Security Type 1 (None) downgrade by default", async () => {
+    const srv = createServer((socket) => {
+      socket.on("error", () => {});
+      let buf = Buffer.alloc(0);
+      socket.write("RFB 003.008\n");
+      socket.on("data", (chunk) => {
+        buf = Buffer.concat([buf, chunk]);
+        if (buf.length >= 12) {
+          socket.write(Buffer.from([1, 1])); // Offer ONLY Type 1 (None)
+        }
+      });
+    });
+    await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", resolve));
+    const port = (srv.address() as { port: number }).port;
+
+    const client = new RfbClient();
+    try {
+      await expect(
+        client.connect({
+          host: "127.0.0.1",
+          port,
+          username: "macuser",
+          password: "secret",
+        }),
+      ).rejects.toThrow(/RFB auth downgrade refused/i);
+    } finally {
+      client.close();
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
+  });
+
+  it("refuses RFB Security Type 2 (VNC DES) by default and allows it only with allowInsecureAuth: true", async () => {
+    const expectedPass = "vncpass8";
+    const challenge = Buffer.from("00112233445566778899aabbccddeeff", "hex");
+    const expectedResp = computeVncDesResponse(challenge, expectedPass);
+
+    const srv = createServer((socket) => {
+      socket.on("error", () => {});
+      let stage: "ver" | "sec" | "des" | "init" = "ver";
+      let buf = Buffer.alloc(0);
+      socket.write("RFB 003.008\n");
+      socket.on("data", (chunk) => {
+        buf = Buffer.concat([buf, chunk]);
+        while (true) {
+          if (stage === "ver") {
+            if (buf.length < 12) return;
+            buf = buf.subarray(12);
+            socket.write(Buffer.from([1, 2])); // Offer ONLY Type 2 (VNC DES)
+            stage = "sec";
+          } else if (stage === "sec") {
+            if (buf.length < 1) return;
+            const chosen = buf[0]!;
+            buf = buf.subarray(1);
+            if (chosen !== 2) {
+              socket.destroy();
+              return;
+            }
+            socket.write(challenge);
+            stage = "des";
+          } else if (stage === "des") {
+            if (buf.length < 16) return;
+            const resp = buf.subarray(0, 16);
+            buf = buf.subarray(16);
+            const result = Buffer.alloc(4);
+            result.writeUInt32BE(resp.equals(expectedResp) ? 0 : 1, 0);
+            socket.write(result);
+            stage = "init";
+          } else {
+            if (buf.length < 1) return;
+            buf = buf.subarray(1);
+            const init = Buffer.alloc(24 + 3);
+            init.writeUInt16BE(2, 0);
+            init.writeUInt16BE(2, 2);
+            init.writeUInt32BE(3, 20);
+            Buffer.from("VNC").copy(init, 24);
+            socket.write(init);
+            return;
+          }
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", resolve));
+    const port = (srv.address() as { port: number }).port;
+
+    const strictClient = new RfbClient();
+    const optInClient = new RfbClient();
+    try {
+      await expect(
+        strictClient.connect({
+          host: "127.0.0.1",
+          port,
+          password: expectedPass,
+        }),
+      ).rejects.toThrow(/RFB auth downgrade refused/i);
+
+      await optInClient.connect({
+        host: "127.0.0.1",
+        port,
+        password: expectedPass,
+        allowInsecureAuth: true,
+      });
+      expect(optInClient.securityTypeUsed).toBe(2);
+      expect(optInClient.desktopName).toBe("VNC");
+    } finally {
+      strictClient.close();
+      optInClient.close();
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
   });
 });

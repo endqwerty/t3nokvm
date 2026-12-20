@@ -100,7 +100,7 @@ describe("RfbClient persistent incremental updates and automatic input release",
     const port = (server.address() as { port: number }).port;
 
     const client = new RfbClient();
-    await client.connect({ host: "127.0.0.1", port });
+    await client.connect({ host: "127.0.0.1", port, allowInsecureAuth: true });
 
     await client.requestUpdate(false);
     await client.readNextUpdate(5000);

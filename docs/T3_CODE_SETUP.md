@@ -39,14 +39,27 @@ node dist/cli.js init \
   --target macbook \
   --host 192.168.1.42 \
   --user yourmacuser \
-  --policy owner-approved \
-  --password-env T3NOKVM_MAC_PASSWORD
+  --policy owner-approved
 ```
 
-Verify connectivity and host health:
+By default, `init` enables strict SSH host key verification (`sshHostKeyStrict: true`), refuses legacy RFB auth downgrades (`rfbAllowInsecureAuth: false`), and configures a macOS Keychain secret ref on macOS or a `0600` secret file ref (`~/.config/t3nokvm/macbook.secret`) on Linux/Windows instead of an environment variable.
+
+Store your login password in macOS Keychain (recommended on macOS):
 
 ```bash
-export T3NOKVM_MAC_PASSWORD="..."   # Or store in file / 1Password / macOS Keychain
+security add-generic-password -s t3nokvm -a yourmacuser -w
+```
+
+Or on Linux/Windows, store it in a `0600` file (readable only by your user account):
+
+```bash
+install -m 0600 /dev/null ~/.config/t3nokvm/macbook.secret
+printf '%s\n' '<your-mac-password>' > ~/.config/t3nokvm/macbook.secret
+```
+
+Verify connectivity, host health, and secret safety:
+
+```bash
 node dist/cli.js doctor --target macbook
 ```
 
@@ -60,7 +73,7 @@ Print the exact T3 Code MCP server registration payload:
 node dist/cli.js print-t3-config
 ```
 
-In T3 Code, register it via `t3_mcp_server_update` (or your T3 Code MCP settings UI), passing the Mac password as a stored T3 secret (`${T3NOKVM_MAC_PASSWORD}` or `{ secretRef }` from `request_secret`) so the secret is **never** exposed in prompts or conversation history:
+In T3 Code, register it via `t3_mcp_server_update` (or your T3 Code MCP settings UI). `print-t3-config` intentionally omits password environment variables so secrets stay in macOS Keychain or a `0600` secret file instead of process environments shared with agents:
 
 ```json
 {
@@ -68,25 +81,32 @@ In T3 Code, register it via `t3_mcp_server_update` (or your T3 Code MCP settings
   "server": {
     "enabled": true,
     "command": "node",
-    "args": ["/absolute/path/to/t3nokvm/dist/cli.js", "mcp"],
-    "env": {
-      "T3NOKVM_MAC_PASSWORD": "${T3NOKVM_MAC_PASSWORD}"
-    }
+    "args": ["/absolute/path/to/t3nokvm/dist/cli.js", "mcp"]
   }
 }
 ```
 
 ---
 
-## Step 4: Live Web KVM & Owner Approval Console (Inside T3 Code Preview or Phone)
+## Step 4: Live Web KVM & Owner Approval Console (Loopback-Only by Default)
 
-Launch the built-in zero-dependency web console to view and click the Mac screen directly inside T3 Code's preview panel (or on your phone over Tailscale), grant/revoke agent leases with one click, heal `pboard`, and engage the instant Kill Switch:
+Launch the built-in zero-dependency web console from an interactive terminal to view and click the Mac screen directly inside T3 Code's preview panel, grant scoped per-capability leases, heal `pboard`, and engage the instant Kill Switch:
 
 ```bash
 node dist/cli.js ui --target macbook --port 4777
 ```
 
-Open `http://127.0.0.1:4777` in T3 Code's browser preview panel (or pass `--host 0.0.0.0` on a private Tailscale network).
+The console binds to loopback (`127.0.0.1`, `::1`, or `localhost`) by default and refuses plain HTTP on non-loopback interfaces unless `--unsafe-allow-non-loopback` is explicitly passed. To reach the console remotely from another workstation or phone, tunnel over SSH or publish over HTTPS via Tailscale Serve:
+
+```bash
+# Option A: SSH local port forwarding from your laptop
+ssh -L 4777:127.0.0.1:4777 youruser@workstation
+
+# Option B: Tailscale Serve HTTPS (keeps t3nokvm bound to 127.0.0.1)
+tailscale serve --https=443 http://127.0.0.1:4777
+```
+
+When launching `t3nokvm ui` from a non-interactive script/service, stdout token printing is blocked to prevent local agents from scraping the owner token; pass `--token-file /path/to/ui.token` (written with mode `0600`) instead.
 
 You can also install the bundled T3 Code agent skill from `skills/t3nokvm/SKILL.md` so agents automatically follow the verified unblock loop.
 
@@ -96,11 +116,11 @@ You can also install the bundled T3 Code agent skill from `skills/t3nokvm/SKILL.
 
 In the default `owner-approved` policy mode:
 - Agents can always call read-only tools (`mac_status`, `mac_screenshot`, `mac_inspect_prompts`).
-- Any mutating or protected action (`mac_click`, `mac_unlock_session`, `mac_keychain_unlock`, `mac_filevault_unlock`) is **denied** until you grant a time-boxed lease locally:
+- Any mutating or protected action (`mac_click`, `mac_move`, `mac_scroll`, `mac_type`, `mac_key`, `mac_unlock_session`, `mac_keychain_unlock`, `mac_filevault_unlock`) is **denied** until you grant a scoped, time-boxed lease locally from an interactive terminal (with Touch ID / macOS owner auth when `t3nokvm-macos` is installed):
 
 ```bash
-# Allow protected prompt & unlock actions on "macbook" for 15 minutes
-node dist/cli.js grant --target macbook --cap all --minutes 15 --reason "Xcode build session"
+# Allow scoped protected-prompt & unlock actions on "macbook" for 15 minutes (max TTL: 60m; --cap all is rejected)
+node dist/cli.js grant --target macbook --cap protected-prompt,unlock-session --minutes 15 --reason "Xcode build session"
 
 # Revoke all active leases immediately
 node dist/cli.js revoke
