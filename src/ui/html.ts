@@ -413,7 +413,27 @@ export function renderHtml(targetId: string): string {
     let lastMoveSent = 0;
     let toastTimer;
     let stream;
+    let streamConnected = false;
+    let initialized = false;
+    let inputQueue = Promise.resolve();
+    const heldKeys = new Map();
     let expiries = [];
+
+    function enqueueInput(url, body) {
+      const run = () =>
+        fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        })
+          .then((res) => {
+            if (res.status === 423) setKilled(true);
+            else if (res.status === 401) setToast('Session expired. Reload from t3nokvm ui.', true);
+          })
+          .catch(() => {});
+      inputQueue = inputQueue.then(run, run);
+      return inputQueue;
+    }
 
     function toggleInspector() {
       const inspector = byId('inspector');
@@ -435,7 +455,12 @@ export function renderHtml(targetId: string): string {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(body),
         });
-        const data = await res.json();
+        let data = {};
+        try {
+          data = await res.json();
+        } catch {
+          data = { error: 'Request failed (' + res.status + ')' };
+        }
         if (!res.ok) {
           setToast(data.error || 'Request failed (' + res.status + ')', true);
         } else {
@@ -454,6 +479,7 @@ export function renderHtml(targetId: string): string {
     }
 
     function showStream(state, live = false) {
+      streamConnected = live;
       const label = byId('streamState');
       if (label.textContent !== state) {
         label.textContent = state;
@@ -464,9 +490,16 @@ export function renderHtml(targetId: string): string {
     }
 
     function connectStream() {
+      if (stream && stream.readyState !== EventSource.CLOSED) return;
       stream = new EventSource('/api/stream');
       stream.addEventListener('frame', (ev) => {
-        const f = JSON.parse(ev.data);
+        if (killed) return;
+        let f;
+        try {
+          f = JSON.parse(ev.data);
+        } catch {
+          return;
+        }
         frameWidth = f.width;
         frameHeight = f.height;
         img.src = 'data:image/png;base64,' + f.pngBase64;
@@ -487,9 +520,12 @@ export function renderHtml(targetId: string): string {
       button.title = active ? 'Disengage kill switch and resume' : 'KILL SWITCH';
       byId('killLabel').textContent = active ? 'Resume' : 'Kill Switch';
       byId('killState').textContent = active ? 'Engaged' : 'Off';
-      byId('statusDot').classList.toggle('danger', active);
+      const dot = byId('statusDot');
+      dot.classList.toggle('danger', active);
       if (active) {
-        stream.close();
+        dot.classList.remove('warn');
+        if (stream) stream.close();
+        heldKeys.clear();
         wrap.blur();
         wrap.removeAttribute('tabindex');
         img.removeAttribute('src');
@@ -497,7 +533,7 @@ export function renderHtml(targetId: string): string {
         showStream('Kill switch active');
         expiries = [];
         renderLeases();
-      } else if (stream.readyState === EventSource.CLOSED) {
+      } else if (!stream || stream.readyState === EventSource.CLOSED) {
         showStream('connecting');
         connectStream();
       }
@@ -505,9 +541,12 @@ export function renderHtml(targetId: string): string {
 
     function toCoords(ev) {
       const rect = img.getBoundingClientRect();
+      if (!rect.width || !rect.height) return null;
+      const rawX = Math.round(((ev.clientX - rect.left) / rect.width) * frameWidth);
+      const rawY = Math.round(((ev.clientY - rect.top) / rect.height) * frameHeight);
       return {
-        x: Math.max(0, Math.round(((ev.clientX - rect.left) / rect.width) * frameWidth)),
-        y: Math.max(0, Math.round(((ev.clientY - rect.top) / rect.height) * frameHeight)),
+        x: Math.max(0, Math.min(frameWidth - 1, rawX)),
+        y: Math.max(0, Math.min(frameHeight - 1, rawY)),
       };
     }
 
@@ -521,48 +560,62 @@ export function renderHtml(targetId: string): string {
     img.addEventListener('contextmenu', (e) => e.preventDefault());
     img.addEventListener('mousedown', (ev) => {
       if (!frameWidth || !frameHeight) return;
+      const pt = toCoords(ev);
+      if (!pt) return;
       ev.preventDefault();
       wrap.focus();
       pointerMask |= buttonBit(ev.button);
-      const { x, y } = toCoords(ev);
-      fetch('/api/pointer', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ x, y, mask: pointerMask }) });
+      enqueueInput('/api/pointer', { x: pt.x, y: pt.y, mask: pointerMask });
     });
     window.addEventListener('mouseup', (ev) => {
       if (pointerMask === 0 || !frameWidth) return;
       pointerMask &= ~buttonBit(ev.button);
-      const { x, y } = toCoords(ev);
-      fetch('/api/pointer', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ x, y, mask: pointerMask }) });
+      const pt = toCoords(ev);
+      if (!pt) return;
+      enqueueInput('/api/pointer', { x: pt.x, y: pt.y, mask: pointerMask });
     });
     img.addEventListener('mousemove', (ev) => {
       if (!frameWidth || (pointerMask === 0 && Date.now() - lastMoveSent < 120)) return;
       if (Date.now() - lastMoveSent < 40) return;
+      const pt = toCoords(ev);
+      if (!pt) return;
       lastMoveSent = Date.now();
-      const { x, y } = toCoords(ev);
-      fetch('/api/pointer', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ x, y, mask: pointerMask }) });
+      enqueueInput('/api/pointer', { x: pt.x, y: pt.y, mask: pointerMask });
     });
     img.addEventListener('wheel', (ev) => {
       if (!frameWidth) return;
+      const pt = toCoords(ev);
+      if (!pt) return;
       ev.preventDefault();
-      const { x, y } = toCoords(ev);
       const deltaY = ev.deltaY > 0 ? 3 : -3;
-      fetch('/api/scroll', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ x, y, deltaY }) });
+      enqueueInput('/api/scroll', { x: pt.x, y: pt.y, deltaY });
     }, { passive: false });
 
     wrap.addEventListener('keydown', (ev) => {
+      if (ev.isComposing) return;
       ev.preventDefault();
-      fetch('/api/key-raw', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key: ev.key, down: true }) });
+      const code = ev.code || ev.key;
+      heldKeys.set(code, ev.key);
+      enqueueInput('/api/key-raw', { key: ev.key, down: true });
     });
     wrap.addEventListener('keyup', (ev) => {
+      if (ev.isComposing) return;
       ev.preventDefault();
-      fetch('/api/key-raw', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key: ev.key, down: false }) });
+      const code = ev.code || ev.key;
+      const key = heldKeys.get(code) || ev.key;
+      heldKeys.delete(code);
+      enqueueInput('/api/key-raw', { key, down: false });
     });
     function releaseInputs() {
       pointerMask = 0;
-      fetch('/api/release-inputs', { method: 'POST' });
+      heldKeys.clear();
+      enqueueInput('/api/release-inputs', {});
     }
-    window.addEventListener('blur', releaseInputs);
+    window.addEventListener('blur', () => {
+      if (!killed && streamConnected) releaseInputs();
+    });
     wrap.addEventListener('blur', () => {
-      if (!killed) releaseInputs();
+      if (!killed && streamConnected) releaseInputs();
     });
 
     async function pullClip() {
@@ -662,10 +715,14 @@ export function renderHtml(targetId: string): string {
     async function sendKey(shortcut) { await api('/api/key', { shortcut }); }
     async function toggleKill() { await api(killed ? '/api/unkill' : '/api/kill'); }
 
-    connectStream();
-    refreshStatus();
+    refreshStatus().finally(() => {
+      initialized = true;
+      if (!killed && (!stream || stream.readyState === EventSource.CLOSED)) {
+        connectStream();
+      }
+    });
     setInterval(() => { if (expiries.length) renderLeases(); }, 1000);
-    setInterval(refreshStatus, 5000);
+    setInterval(() => { if (initialized) refreshStatus(); }, 5000);
   </script>
 </body>
 </html>`;
