@@ -51,7 +51,8 @@ T3 Code Agent (MCP stdio)      Browser / T3 Preview Panel / Phone
 - Installed reversibly into `gui/$UID` via `scripts/install-watchdog.sh` (removed via `scripts/uninstall-watchdog.sh`).
 - Runs a `DispatchSourceTimer` every 2 seconds that probes `pbpaste` in an isolated subprocess with a 500ms timeout.
 - After 2 consecutive probe failures, automatically restarts `pboard` (`killall -9 pboard`) and verifies recovery, preventing the `"no agent on console"` Screen Sharing stall.
-- Optionally retains a LaunchAgent-owned `CGVirtualDisplay` (`3840x2160` 4K HiDPI) inside the active Aqua session.
+- Optionally retains a LaunchAgent-owned `CGVirtualDisplay` (`3840x2160` 4K HiDPI) inside the active Aqua session (`WITH_VIRTUAL_DISPLAY=true`).
+- Optionally monitors default gateway reachability (`WITH_WIFI_HEAL=true` / `--wifi-heal`) and bounces the detected macOS Wi-Fi interface (`networksetup -setairportpower <dev> off/on`) after sustained connectivity loss (default 15 misses / ~30s, 120s cooldown), paired with bounded exponential-backoff RFB auto-reconnect (`1s -> 15s`) in `TargetSession`.
 
 ---
 
