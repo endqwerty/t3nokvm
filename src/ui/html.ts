@@ -609,9 +609,24 @@ export function renderHtml(targetId: string): string {
     });
     function releaseInputs() {
       pointerMask = 0;
-      fetch('/api/release-inputs', { method: 'POST' });
+      fetch('/api/release-inputs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+    }
+    function releaseInputsKeepalive() {
+      pointerMask = 0;
+      fetch('/api/release-inputs', {
+        method: 'POST',
+        keepalive: true,
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
     }
     window.addEventListener('blur', releaseInputs);
+    window.addEventListener('pagehide', releaseInputsKeepalive);
+    window.addEventListener('beforeunload', releaseInputsKeepalive);
     wrap.addEventListener('blur', () => {
       if (!killed) releaseInputs();
     });

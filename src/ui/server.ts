@@ -33,6 +33,20 @@ import {
 import { TargetExecutor } from "../transport/target.js";
 import { renderHtml } from "./html.js";
 
+const MAX_JSON_BODY_BYTES = 128 * 1024;
+const MAX_SSE_CLIENTS = 8;
+const MAX_SSE_BACKLOG_BYTES = 4 * 1024 * 1024;
+const KILL_MONITOR_INTERVAL_MS = 500;
+
+const SECURITY_HEADERS: Record<string, string> = {
+  "Content-Security-Policy":
+    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+  "X-Frame-Options": "DENY",
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "no-referrer",
+  "Cache-Control": "no-store",
+};
+
 export function isLoopbackHost(host: string): boolean {
   const normalized = host.trim().toLowerCase();
   return (
@@ -43,23 +57,148 @@ export function isLoopbackHost(host: string): boolean {
   );
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
-  const chunks: Buffer[] = [];
-  for await (const c of req) {
-    chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+function formatHostForUrl(host: string): string {
+  const trimmed = host.trim();
+  if (trimmed.includes(":") && !trimmed.startsWith("[")) {
+    return `[${trimmed}]`;
   }
-  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  return trimmed;
+}
+
+function normalizeHostname(host: string): string {
+  const trimmed = host.trim().toLowerCase();
+  if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
+
+function parseHostHeader(value: string): { hostname: string; port: string | null } | null {
+  const trimmed = value.trim().toLowerCase();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("[")) {
+    const end = trimmed.indexOf("]");
+    if (end < 0) return null;
+    const hostname = trimmed.slice(1, end);
+    if (!hostname) return null;
+    const rest = trimmed.slice(end + 1);
+    if (!rest) return { hostname, port: null };
+    if (!rest.startsWith(":")) return null;
+    const port = rest.slice(1);
+    if (!/^\d+$/.test(port)) return null;
+    return { hostname, port };
+  }
+  const firstColon = trimmed.indexOf(":");
+  if (firstColon < 0) return { hostname: trimmed, port: null };
+  if (trimmed.indexOf(":", firstColon + 1) >= 0) return null;
+  const hostname = trimmed.slice(0, firstColon);
+  const port = trimmed.slice(firstColon + 1);
+  if (!hostname || !port || !/^\d+$/.test(port)) return null;
+  return { hostname, port };
+}
+
+class HttpError extends Error {
+  constructor(
+    public readonly status: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = "HttpError";
+  }
+}
+
+async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const contentLengthHeader = req.headers["content-length"];
+  if (typeof contentLengthHeader === "string") {
+    const contentLength = Number(contentLengthHeader);
+    if (Number.isFinite(contentLength) && contentLength > MAX_JSON_BODY_BYTES) {
+      throw new HttpError(413, "Request body too large.");
+    }
+  }
+  const raw = await new Promise<string>((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+    const cleanup = () => {
+      req.off("data", onData);
+      req.off("end", onEnd);
+      req.off("error", onError);
+    };
+    const onData = (chunk: Buffer | string) => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.length;
+      if (total > MAX_JSON_BODY_BYTES) {
+        settled = true;
+        cleanup();
+        req.resume();
+        reject(new HttpError(413, "Request body too large."));
+        return;
+      }
+      chunks.push(buf);
+    };
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(Buffer.concat(chunks).toString("utf8").trim());
+    };
+    const onError = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+    req.on("data", onData);
+    req.on("end", onEnd);
+    req.on("error", onError);
+  });
   if (!raw) return {};
-  return JSON.parse(raw) as Record<string, unknown>;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new HttpError(400, "Invalid JSON body.");
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new HttpError(400, "JSON body must be an object.");
+  }
+  return parsed as Record<string, unknown>;
 }
 
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   const body = JSON.stringify(payload);
   res.writeHead(status, {
+    ...SECURITY_HEADERS,
     "Content-Type": "application/json; charset=utf-8",
-    "Cache-Control": "no-store",
   });
   res.end(body);
+}
+
+interface SseClient {
+  res: ServerResponse;
+  cleanup: () => void;
+}
+
+function closeSseForKill(client: SseClient): void {
+  client.cleanup();
+  const { res } = client;
+  if (res.writableEnded || res.destroyed) return;
+  try {
+    res.write("event: status\ndata: killed\n\n");
+  } catch {
+    // Ignore write failures when terminating killed streams.
+  }
+  if (!res.writableEnded) {
+    res.end();
+  }
+}
+
+function evictSseClient(client: SseClient): void {
+  client.cleanup();
+  if (!client.res.writableEnded && !client.res.destroyed) {
+    client.res.destroy();
+  }
 }
 
 function readRecentAudit(filePath: string, limit = 30): unknown[] {
@@ -135,8 +274,11 @@ export async function startWebUiServer(options: StartUiOptions = {}): Promise<{
   }
   const port = options.port ?? 4777;
   const auth = new OwnerSessionAuth(options.ownerToken);
-  const sessionManager = new TargetSessionManager();
-  const sseClients = new Set<ServerResponse>();
+  const sseClients = new Set<SseClient>();
+  const allowedHostnames = isLoopbackHost(host)
+    ? new Set(["127.0.0.1", "localhost", "::1"])
+    : new Set([normalizeHostname(host)]);
+  let boundPort = port;
 
   const getContext = () => {
     const config = loadConfig();
@@ -156,29 +298,68 @@ export async function startWebUiServer(options: StartUiOptions = {}): Promise<{
     return { config, target, exec, policy, audit };
   };
 
+  const sessionManager = new TargetSessionManager({
+    isKilled: () => {
+      try {
+        return getContext().policy.isKilled();
+      } catch {
+        return false;
+      }
+    },
+  });
+
+  const isAllowedHost = (hostHeader: string | undefined): boolean => {
+    if (typeof hostHeader !== "string") return false;
+    const parsed = parseHostHeader(hostHeader);
+    if (!parsed) return false;
+    if (!allowedHostnames.has(parsed.hostname)) return false;
+    if (parsed.port !== null && boundPort > 0 && parsed.port !== String(boundPort)) {
+      return false;
+    }
+    return true;
+  };
+
   const server = createServer(async (req, res) => {
     try {
-      const url = new URL(req.url ?? "/", `http://${host}:${port}`);
+      const hostHeader = req.headers["host"];
+      if (!isAllowedHost(hostHeader)) {
+        sendJson(res, 403, { error: "Forbidden host." });
+        return;
+      }
+      const rawUrl = req.url ?? "/";
+      if (!rawUrl.startsWith("/") || rawUrl.startsWith("//")) {
+        sendJson(res, 403, { error: "Forbidden request target." });
+        return;
+      }
+      const url = new URL(rawUrl, `http://${formatHostForUrl(host)}:${boundPort}`);
 
       // Owner token bootstrap: GET /?token=<ownerToken> sets HttpOnly cookie and strips token from URL
       if (req.method === "GET" && url.pathname === "/") {
         const qToken = url.searchParams.get("token");
         if (qToken && auth.verifyToken(qToken)) {
           res.writeHead(302, {
+            ...SECURITY_HEADERS,
             Location: "/",
-            "Set-Cookie": auth.makeCookieHeader(),
-            "Cache-Control": "no-store",
+            "Set-Cookie": auth.makeCookieHeader({
+              secure: req.headers["x-forwarded-proto"] === "https",
+            }),
           });
           res.end();
           return;
         }
         if (!auth.isAuthorized(req, url)) {
-          res.writeHead(401, { "Content-Type": "text/plain; charset=utf-8" });
+          res.writeHead(401, {
+            ...SECURITY_HEADERS,
+            "Content-Type": "text/plain; charset=utf-8",
+          });
           res.end("Unauthorized: open the authenticated URL printed by `t3nokvm ui` (/?token=...).");
           return;
         }
         const { target } = getContext();
-        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.writeHead(200, {
+          ...SECURITY_HEADERS,
+          "Content-Type": "text/html; charset=utf-8",
+        });
         res.end(renderHtml(target.id));
         return;
       }
@@ -191,41 +372,119 @@ export async function startWebUiServer(options: StartUiOptions = {}): Promise<{
         return;
       }
 
+      if (req.method === "POST" && url.pathname.startsWith("/api/")) {
+        const origin = req.headers["origin"];
+        if (origin !== undefined) {
+          const scheme = req.headers["x-forwarded-proto"] === "https" ? "https" : "http";
+          const expectedOrigin = `${scheme}://${String(hostHeader).trim().toLowerCase()}`;
+          if (typeof origin !== "string" || origin.toLowerCase() !== expectedOrigin) {
+            sendJson(res, 403, { error: "Cross-origin request rejected." });
+            return;
+          }
+        }
+        const secFetchSite = req.headers["sec-fetch-site"];
+        if (secFetchSite !== undefined) {
+          const siteValue = Array.isArray(secFetchSite) ? secFetchSite[0] : secFetchSite;
+          if (siteValue !== "same-origin" && siteValue !== "none") {
+            sendJson(res, 403, { error: "Cross-site request rejected." });
+            return;
+          }
+        }
+        const contentType = req.headers["content-type"];
+        if (
+          typeof contentType !== "string" ||
+          !contentType.toLowerCase().startsWith("application/json")
+        ) {
+          sendJson(res, 415, { error: "Content-Type must be application/json." });
+          return;
+        }
+      }
+
       const { config, target, exec, policy, audit } = getContext();
+
+      const rejectIfKilled = (): boolean => {
+        if (!policy.isKilled()) return false;
+        sendJson(res, 423, { error: "Kill switch is active. Disengage kill switch first." });
+        return true;
+      };
 
       if (req.method === "GET" && url.pathname === "/api/stream") {
         if (policy.isKilled()) {
           sendJson(res, 423, { error: "Kill switch active. Disengage kill switch to resume stream." });
           return;
         }
+        if (sseClients.size >= MAX_SSE_CLIENTS) {
+          sendJson(res, 429, { error: "Too many active stream connections." });
+          return;
+        }
         res.writeHead(200, {
+          ...SECURITY_HEADERS,
           "Content-Type": "text/event-stream",
-          "Cache-Control": "no-cache",
           Connection: "keep-alive",
         });
-        sseClients.add(res);
+        res.flushHeaders?.();
         const session = sessionManager.getOrCreate(target);
+        let cleaned = false;
+        let client: SseClient;
+        const cleanup = () => {
+          if (cleaned) return;
+          cleaned = true;
+          session.off("frame", onFrame);
+          session.off("disconnected", onDisconnected);
+          session.off("reconnecting", onReconnecting);
+          session.off("reconnected", onReconnected);
+          sseClients.delete(client);
+        };
+        client = { res, cleanup };
+        const isBackpressured = () =>
+          res.writableNeedDrain || res.writableLength > MAX_SSE_BACKLOG_BYTES;
+        const writeEvent = (event: string, data: string) => {
+          if (res.writableEnded || res.destroyed) {
+            cleanup();
+            return;
+          }
+          if (isBackpressured()) {
+            evictSseClient(client);
+            return;
+          }
+          res.write(`event: ${event}\ndata: ${data}\n\n`);
+          if (isBackpressured()) {
+            evictSseClient(client);
+          }
+        };
+        function onFrame(frame: StreamFramePayload): void {
+          if (policy.isKilled()) {
+            closeSseForKill(client);
+            return;
+          }
+          writeEvent("frame", JSON.stringify(frame));
+        }
+        function onDisconnected(msg: string): void {
+          if (policy.isKilled()) {
+            closeSseForKill(client);
+            return;
+          }
+          writeEvent("status", `disconnected (${msg})`);
+        }
+        function onReconnecting(ev: { attempt: number; delayMs: number }): void {
+          if (policy.isKilled()) {
+            closeSseForKill(client);
+            return;
+          }
+          writeEvent("status", `reconnecting (attempt #${ev.attempt} in ${Math.round(ev.delayMs / 1000)}s)...`);
+        }
+        function onReconnected(): void {
+          if (policy.isKilled()) {
+            closeSseForKill(client);
+            return;
+          }
+          writeEvent("status", "reconnected");
+        }
 
-        const onFrame = (frame: StreamFramePayload) => {
-          if (!res.writableEnded) {
-            res.write(`event: frame\ndata: ${JSON.stringify(frame)}\n\n`);
-          }
-        };
-        const onDisconnected = (msg: string) => {
-          if (!res.writableEnded) {
-            res.write(`event: status\ndata: disconnected (${msg})\n\n`);
-          }
-        };
-        const onReconnecting = (ev: { attempt: number; delayMs: number }) => {
-          if (!res.writableEnded) {
-            res.write(`event: status\ndata: reconnecting (attempt #${ev.attempt} in ${Math.round(ev.delayMs / 1000)}s)...\n\n`);
-          }
-        };
-        const onReconnected = () => {
-          if (!res.writableEnded) {
-            res.write(`event: status\ndata: reconnected\n\n`);
-          }
-        };
+        sseClients.add(client);
+        res.on("close", cleanup);
+        res.on("error", cleanup);
+        req.on("close", cleanup);
         session.on("frame", onFrame);
         session.on("disconnected", onDisconnected);
         session.on("reconnecting", onReconnecting);
@@ -233,17 +492,13 @@ export async function startWebUiServer(options: StartUiOptions = {}): Promise<{
 
         const cached = session.getLastFrame();
         if (cached) onFrame(cached);
-        void session.ensureConnected().catch((err) => {
-          onDisconnected(err instanceof Error ? err.message : String(err));
-        });
-
-        req.on("close", () => {
-          session.off("frame", onFrame);
-          session.off("disconnected", onDisconnected);
-          session.off("reconnecting", onReconnecting);
-          session.off("reconnected", onReconnected);
-          sseClients.delete(res);
-        });
+        if (!cleaned) {
+          void session.ensureConnected().catch((err) => {
+            if (!cleaned) {
+              onDisconnected(err instanceof Error ? err.message : String(err));
+            }
+          });
+        }
         return;
       }
 
@@ -279,7 +534,20 @@ export async function startWebUiServer(options: StartUiOptions = {}): Promise<{
 
       // Owner-authenticated kill/unkill/grant/revoke routes
       if (req.method === "POST" && url.pathname === "/api/grant") {
+        if (policy.isKilled()) {
+          audit.record({
+            actor: "owner-ui",
+            target: target.id,
+            action: "ui_grant",
+            capability: "owner-policy",
+            decision: "deny",
+            reason: "Kill switch active",
+          });
+          sendJson(res, 423, { error: "Kill switch is active. Disengage kill switch first." });
+          return;
+        }
         const body = await readJsonBody(req);
+        if (rejectIfKilled()) return;
         const rawMinutes = body["minutes"] === undefined ? 15 : Number(body["minutes"]);
         if (!Number.isFinite(rawMinutes) || rawMinutes <= 0) {
           sendJson(res, 400, { error: "minutes must be a positive number (max 60)." });
@@ -312,6 +580,14 @@ export async function startWebUiServer(options: StartUiOptions = {}): Promise<{
               ? body["reason"].trim()
               : "Granted from authenticated t3nokvm web console",
         });
+        audit.record({
+          actor: "owner-ui",
+          target: target.id,
+          action: "ui_grant",
+          capability: capabilities.join(","),
+          decision: "allow",
+          metadata: { minutes, leaseId: lease.id, capabilities },
+        });
         sendJson(res, 200, {
           ok: true,
           message: `Granted ${minutes}m lease for [${capabilities.join(", ")}] (${lease.id})`,
@@ -322,37 +598,85 @@ export async function startWebUiServer(options: StartUiOptions = {}): Promise<{
 
       if (req.method === "POST" && url.pathname === "/api/revoke") {
         policy.revokeAllLeases();
+        audit.record({
+          actor: "owner-ui",
+          target: target.id,
+          action: "ui_revoke",
+          capability: "owner-policy",
+          decision: "allow",
+        });
         sendJson(res, 200, { ok: true, message: "All agent leases revoked." });
         return;
       }
 
       if (req.method === "POST" && url.pathname === "/api/kill") {
         policy.engageKillSwitch("Owner engaged kill switch in t3nokvm web console");
-        policy.revokeAllLeases();
-        await sessionManager.killAll();
-        for (const client of sseClients) {
-          client.write("event: status\ndata: killed\n\n");
-          client.end();
+        let revokeError: string | null = null;
+        try {
+          policy.revokeAllLeases();
+        } catch (err) {
+          revokeError = err instanceof Error ? err.message : String(err);
         }
-        sseClients.clear();
+        try {
+          await sessionManager.killAll();
+        } finally {
+          for (const client of [...sseClients]) {
+            closeSseForKill(client);
+          }
+        }
+        audit.record({
+          actor: "owner-ui",
+          target: target.id,
+          action: "ui_kill",
+          capability: "owner-policy",
+          decision: revokeError ? "error" : "allow",
+          ...(revokeError ? { reason: `lease revocation failed: ${revokeError}` } : {}),
+        });
+        if (revokeError) {
+          sendJson(res, 500, {
+            error: `Kill switch ENGAGED and sessions terminated, but lease revocation failed: ${revokeError}`,
+            killSwitchActive: true,
+          });
+          return;
+        }
         sendJson(res, 200, { ok: true, message: "Kill switch ENGAGED. All active streams and leases terminated." });
         return;
       }
 
       if (req.method === "POST" && url.pathname === "/api/unkill") {
         policy.disengageKillSwitch();
+        if (policy.isSystemKilled()) {
+          audit.record({
+            actor: "owner-ui",
+            target: target.id,
+            action: "ui_unkill",
+            capability: "owner-policy",
+            decision: "deny",
+            reason: "System kill switch still active",
+          });
+          sendJson(res, 403, {
+            error: "System kill switch is still active. System control remains blocked.",
+            killSwitchActive: true,
+          });
+          return;
+        }
+        audit.record({
+          actor: "owner-ui",
+          target: target.id,
+          action: "ui_unkill",
+          capability: "owner-policy",
+          decision: "allow",
+        });
         sendJson(res, 200, { ok: true, message: "Kill switch disengaged." });
         return;
       }
 
       // Block all mutating/control actions immediately if kill switch is active
-      if (policy.isKilled()) {
-        sendJson(res, 423, { error: "Kill switch is active. Disengage kill switch first." });
-        return;
-      }
+      if (rejectIfKilled()) return;
 
       if (req.method === "POST" && url.pathname === "/api/pointer") {
         const body = await readJsonBody(req);
+        if (rejectIfKilled()) return;
         const session = sessionManager.getOrCreate(target);
         await session.pointer(Number(body["x"] ?? 0), Number(body["y"] ?? 0), Number(body["mask"] ?? 0));
         sendJson(res, 200, { ok: true });
@@ -361,6 +685,7 @@ export async function startWebUiServer(options: StartUiOptions = {}): Promise<{
 
       if (req.method === "POST" && url.pathname === "/api/scroll") {
         const body = await readJsonBody(req);
+        if (rejectIfKilled()) return;
         const session = sessionManager.getOrCreate(target);
         await session.scroll(Number(body["x"] ?? 0), Number(body["y"] ?? 0), Number(body["deltaY"] ?? 0));
         sendJson(res, 200, { ok: true });
@@ -369,6 +694,7 @@ export async function startWebUiServer(options: StartUiOptions = {}): Promise<{
 
       if (req.method === "POST" && url.pathname === "/api/key-raw") {
         const body = await readJsonBody(req);
+        if (rejectIfKilled()) return;
         const ks = browserKeyToKeysym(String(body["key"] ?? ""));
         if (ks !== null) {
           const session = sessionManager.getOrCreate(target);
@@ -387,6 +713,7 @@ export async function startWebUiServer(options: StartUiOptions = {}): Promise<{
 
       if (req.method === "POST" && url.pathname === "/api/type") {
         const body = await readJsonBody(req);
+        if (rejectIfKilled()) return;
         const text = String(body["text"] ?? "");
         const session = sessionManager.getOrCreate(target);
         audit.record({ actor: "owner-ui", target: target.id, action: "ui_type", capability: "input", decision: "allow", metadata: { length: text.length } });
@@ -398,6 +725,7 @@ export async function startWebUiServer(options: StartUiOptions = {}): Promise<{
 
       if (req.method === "POST" && url.pathname === "/api/key") {
         const body = await readJsonBody(req);
+        if (rejectIfKilled()) return;
         const shortcut = String(body["shortcut"] ?? "return");
         const session = sessionManager.getOrCreate(target);
         await session.pressShortcut(shortcut);
@@ -433,6 +761,7 @@ export async function startWebUiServer(options: StartUiOptions = {}): Promise<{
 
       if (req.method === "POST" && url.pathname === "/api/clipboard/push") {
         const body = await readJsonBody(req);
+        if (rejectIfKilled()) return;
         const text = String(body["text"] ?? "");
         const out = await pushMacClipboard(exec, text);
         audit.record({ actor: "owner-ui", target: target.id, action: "ui_clipboard_push", capability: "clipboard", decision: "allow", metadata: { bytes: out.byteLength } });
@@ -442,6 +771,7 @@ export async function startWebUiServer(options: StartUiOptions = {}): Promise<{
 
       if (req.method === "POST" && url.pathname === "/api/virtual-display") {
         const body = await readJsonBody(req);
+        if (rejectIfKilled()) return;
         const action = body["action"] === "stop" ? "stop" : "start";
         const out = await manageVirtualDisplay(exec, action, {
           width: Number(body["width"] ?? 1920),
@@ -467,22 +797,53 @@ export async function startWebUiServer(options: StartUiOptions = {}): Promise<{
 
       sendJson(res, 404, { error: "Not found" });
     } catch (err) {
+      if (err instanceof HttpError) {
+        sendJson(res, err.status, { error: err.message });
+        return;
+      }
       sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
     }
   });
 
   await new Promise<void>((resolve) => server.listen(port, host, resolve));
   const addr = server.address();
-  const actualPort = typeof addr === "object" && addr ? addr.port : port;
-  const baseUrl = `http://${host}:${actualPort}`;
+  boundPort = typeof addr === "object" && addr ? addr.port : port;
+  const baseUrl = `http://${formatHostForUrl(host)}:${boundPort}`;
   const authUrl = `${baseUrl}/?token=${encodeURIComponent(auth.token)}`;
+
+  let killMonitorRunning = false;
+  const killMonitor = setInterval(() => {
+    if (killMonitorRunning) return;
+    killMonitorRunning = true;
+    void (async () => {
+      try {
+        const { policy } = getContext();
+        if (!policy.isKilled()) return;
+        for (const client of [...sseClients]) {
+          closeSseForKill(client);
+        }
+        await sessionManager.killAll();
+      } catch {
+        // Ignore transient monitor errors; the next tick will retry.
+      } finally {
+        killMonitorRunning = false;
+      }
+    })();
+  }, KILL_MONITOR_INTERVAL_MS);
+  killMonitor.unref?.();
 
   return {
     url: baseUrl,
     authUrl,
     ownerToken: auth.token,
     close: async () => {
-      for (const c of sseClients) c.end();
+      clearInterval(killMonitor);
+      for (const client of [...sseClients]) {
+        client.cleanup();
+        if (!client.res.writableEnded) {
+          client.res.end();
+        }
+      }
       sseClients.clear();
       await sessionManager.killAll();
       await new Promise<void>((resolve, reject) =>

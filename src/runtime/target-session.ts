@@ -23,7 +23,10 @@ export interface TargetSessionOptions {
   autoReconnect?: boolean;
   initialReconnectDelayMs?: number;
   maxReconnectDelayMs?: number;
+  isKilled?: () => boolean;
 }
+
+const INPUT_RELEASE_TIMEOUT_MS = 1500;
 
 /**
  * Maintains a persistent SSH tunnel + persistent incremental RFB connection per target Mac.
@@ -36,8 +39,9 @@ export class TargetSession extends EventEmitter {
   private tunnel: ManagedSshTunnel | null = null;
   private client: RfbClient | null = null;
   private connecting: Promise<void> | null = null;
-  private streaming = false;
-  private manuallyClosed = false;
+  private streamingClient: RfbClient | null = null;
+  private closed = false;
+  private connectionGeneration = 0;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private reconnectAttempts = 0;
   private seq = 0;
@@ -47,6 +51,7 @@ export class TargetSession extends EventEmitter {
   private readonly autoReconnect: boolean;
   private readonly initialReconnectDelayMs: number;
   private readonly maxReconnectDelayMs: number;
+  private readonly isKilled?: () => boolean;
 
   constructor(
     public readonly target: TargetConfig,
@@ -56,82 +61,144 @@ export class TargetSession extends EventEmitter {
     this.autoReconnect = options.autoReconnect ?? true;
     this.initialReconnectDelayMs = options.initialReconnectDelayMs ?? 1000;
     this.maxReconnectDelayMs = options.maxReconnectDelayMs ?? 15000;
+    this.isKilled = options.isKilled;
   }
 
   isActive(): boolean {
-    return this.client !== null && this.client.isConnected();
+    return !this.closed && this.client !== null && this.client.isConnected();
   }
 
   getLastFrame(): StreamFramePayload | null {
     return this.lastFrame;
   }
 
+  private isKilledNow(): boolean {
+    return this.isKilled?.() ?? false;
+  }
+
+  private assertAttemptActive(generation: number): void {
+    if (this.closed || generation !== this.connectionGeneration) {
+      throw new Error(`Connection attempt aborted for ${this.target.id}`);
+    }
+    if (this.isKilledNow()) {
+      throw new Error(`Kill switch active for ${this.target.id}`);
+    }
+  }
+
   async ensureConnected(): Promise<RfbClient> {
-    this.manuallyClosed = false;
+    if (this.closed) {
+      throw new Error(`RFB session for ${this.target.id} is closed`);
+    }
+    if (this.isKilledNow()) {
+      throw new Error(`Kill switch active for ${this.target.id}`);
+    }
     this.clearReconnectTimer();
     if (this.client && this.client.isConnected()) {
       return this.client;
     }
     if (this.connecting) {
       await this.connecting;
+      if (this.closed) {
+        throw new Error(`RFB session for ${this.target.id} is closed`);
+      }
       if (this.client && this.client.isConnected()) {
         return this.client;
       }
+      throw new Error(`Failed to establish persistent RFB session for ${this.target.id}`);
     }
 
-    this.connecting = this.connectInternal();
+    const attempt = this.connectInternal();
+    this.connecting = attempt;
     try {
-      await this.connecting;
+      await attempt;
     } finally {
-      this.connecting = null;
+      if (this.connecting === attempt) {
+        this.connecting = null;
+      }
     }
-    if (!this.client) {
+    if (this.closed) {
+      throw new Error(`RFB session for ${this.target.id} is closed`);
+    }
+    if (!this.client || !this.client.isConnected()) {
       throw new Error(`Failed to establish persistent RFB session for ${this.target.id}`);
     }
     return this.client;
   }
 
   private async connectInternal(): Promise<void> {
+    const generation = ++this.connectionGeneration;
     await this.teardownConnection();
+    this.assertAttemptActive(generation);
 
-    let host = this.target.rfbHost;
-    let port = this.target.rfbPort;
+    let tunnel: ManagedSshTunnel | null = null;
+    let client: RfbClient | null = null;
 
-    if (this.target.mode === "ssh" && this.target.rfbTunnelOverSsh) {
-      this.tunnel = await openSshTunnel(this.target, this.target.rfbHost, this.target.rfbPort);
-      host = this.tunnel.localHost;
-      port = this.tunnel.localPort;
+    try {
+      let host = this.target.rfbHost;
+      let port = this.target.rfbPort;
+
+      if (this.target.mode === "ssh" && this.target.rfbTunnelOverSsh) {
+        tunnel = await openSshTunnel(this.target, this.target.rfbHost, this.target.rfbPort);
+        this.assertAttemptActive(generation);
+        host = tunnel.localHost;
+        port = tunnel.localPort;
+      }
+
+      const passwordRef = this.target.rfbPasswordRef ?? this.target.loginPasswordRef;
+      const password = passwordRef
+        ? resolveSecret(passwordRef, `RFB password for ${this.target.id}`)
+        : undefined;
+      const username = this.target.rfbUsername ?? this.target.sshUser ?? process.env["USER"];
+
+      client = new RfbClient();
+      await client.connect({
+        host,
+        port,
+        username,
+        password,
+        ignoreClipboard: true,
+        allowInsecureAuth: this.target.rfbAllowInsecureAuth ?? false,
+      });
+      this.assertAttemptActive(generation);
+
+      // Fetch initial full frame immediately so viewers see screen right away
+      const initial = await client.captureFrame(15000);
+      this.assertAttemptActive(generation);
+
+      const committedClient = client;
+      const committedTunnel = tunnel;
+      this.tunnel = committedTunnel;
+      this.client = committedClient;
+      tunnel = null;
+      client = null;
+
+      this.publishFrame(initial, true);
+
+      if (this.reconnectAttempts > 0) {
+        const recoveredAttempt = this.reconnectAttempts;
+        this.reconnectAttempts = 0;
+        this.emit("reconnected", { attempt: recoveredAttempt });
+      }
+
+      // Start single-reader incremental RFB loop
+      this.startIncrementalLoop(committedClient);
+    } catch (err) {
+      if (client) {
+        try {
+          client.close();
+        } catch {
+          // Ignore cleanup failures on a partially established connection.
+        }
+      }
+      if (tunnel) {
+        try {
+          tunnel.close();
+        } catch {
+          // Ignore cleanup failures on a partially established tunnel.
+        }
+      }
+      throw err;
     }
-
-    const passwordRef = this.target.rfbPasswordRef ?? this.target.loginPasswordRef;
-    const password = passwordRef
-      ? resolveSecret(passwordRef, `RFB password for ${this.target.id}`)
-      : undefined;
-    const username = this.target.rfbUsername ?? this.target.sshUser ?? process.env["USER"];
-
-    const client = new RfbClient();
-    await client.connect({
-      host,
-      port,
-      username,
-      password,
-      ignoreClipboard: true,
-      allowInsecureAuth: this.target.rfbAllowInsecureAuth ?? false,
-    });
-    this.client = client;
-
-    // Fetch initial full frame immediately so viewers see screen right away
-    const initial = await client.captureFrame(15000);
-    this.publishFrame(initial, true);
-
-    if (this.reconnectAttempts > 0) {
-      const recoveredAttempt = this.reconnectAttempts;
-      this.reconnectAttempts = 0;
-      this.emit("reconnected", { attempt: recoveredAttempt });
-    }
-
-    // Start single-reader incremental RFB loop
-    this.startIncrementalLoop(client);
   }
 
   private clearReconnectTimer(): void {
@@ -142,7 +209,14 @@ export class TargetSession extends EventEmitter {
   }
 
   private scheduleReconnect(reason: string): void {
-    if (!this.autoReconnect || this.manuallyClosed || this.reconnectTimer) {
+    if (
+      !this.autoReconnect ||
+      this.closed ||
+      this.isKilledNow() ||
+      this.reconnectTimer ||
+      this.connecting ||
+      (this.client && this.client.isConnected())
+    ) {
       return;
     }
     this.reconnectAttempts += 1;
@@ -156,29 +230,37 @@ export class TargetSession extends EventEmitter {
 
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
-      if (this.manuallyClosed) return;
-      void this.connectInternal().catch((err) => {
+      if (this.closed || this.isKilledNow()) return;
+      void this.ensureConnected().catch((err) => {
         const msg = err instanceof Error ? err.message : String(err);
-        this.scheduleReconnect(msg);
+        if (!this.closed && !this.isKilledNow()) {
+          this.scheduleReconnect(msg);
+        }
       });
     }, delayMs);
   }
 
   private startIncrementalLoop(client: RfbClient): void {
-    if (this.streaming) return;
-    this.streaming = true;
+    if (this.streamingClient === client) return;
+    this.streamingClient = client;
 
     void (async () => {
       let dropReason: string | null = null;
       try {
-        while (this.streaming && this.client === client && client.isConnected()) {
+        while (
+          this.streamingClient === client &&
+          !this.closed &&
+          !this.isKilledNow() &&
+          client.isConnected()
+        ) {
           await client.requestUpdate(true);
           // RFC 6143 allows long waits when desktop is completely idle
           const update = await client.readNextUpdate(60_000);
-          if (!this.streaming || this.client !== client) break;
+          if (this.streamingClient !== client || this.closed || this.isKilledNow()) break;
           if (update.resized) {
             await client.requestUpdate(false);
             await client.readNextUpdate(15_000);
+            if (this.streamingClient !== client || this.closed || this.isKilledNow()) break;
           }
           if (update.rectCount > 0 || update.resized) {
             const now = Date.now();
@@ -188,14 +270,19 @@ export class TargetSession extends EventEmitter {
           }
         }
       } catch (err) {
-        if (this.streaming && !this.manuallyClosed) {
+        if (this.streamingClient === client && !this.closed && !this.isKilledNow()) {
           dropReason = err instanceof Error ? err.message : String(err);
           this.emit("disconnected", dropReason);
         }
       } finally {
-        this.streaming = false;
-        if (dropReason && !this.manuallyClosed) {
+        if (this.streamingClient === client) {
+          this.streamingClient = null;
+        }
+        const killed = this.isKilledNow();
+        if ((dropReason || this.closed || killed) && this.client === client) {
           await this.teardownConnection();
+        }
+        if (dropReason && !this.closed && !killed) {
           this.scheduleReconnect(dropReason);
         }
       }
@@ -263,38 +350,86 @@ export class TargetSession extends EventEmitter {
 
   async releaseAllInputs(): Promise<void> {
     if (this.client) {
-      await this.client.releaseAllInputs();
+      await this.releaseInputsWithTimeout(this.client);
     }
   }
 
+  private async releaseInputsWithTimeout(
+    client: RfbClient,
+    timeoutMs = INPUT_RELEASE_TIMEOUT_MS,
+  ): Promise<void> {
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      let timer: NodeJS.Timeout;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      timer = setTimeout(finish, timeoutMs);
+      timer.unref?.();
+      try {
+        client.releaseAllInputs().then(finish, finish);
+      } catch {
+        finish();
+      }
+    });
+  }
+
   private async teardownConnection(): Promise<void> {
-    this.streaming = false;
-    if (this.client) {
-      await this.client.releaseAllInputs().catch(() => {});
-      this.client.close();
-      this.client = null;
-    }
-    if (this.tunnel) {
-      this.tunnel.close();
-      this.tunnel = null;
+    this.streamingClient = null;
+    const client = this.client;
+    const tunnel = this.tunnel;
+    this.client = null;
+    this.tunnel = null;
+    try {
+      if (client) {
+        await this.releaseInputsWithTimeout(client);
+      }
+    } finally {
+      if (client) {
+        try {
+          client.close();
+        } catch {
+          // Ignore close failures during teardown.
+        }
+      }
+      if (tunnel) {
+        try {
+          tunnel.close();
+        } catch {
+          // Ignore tunnel close failures during teardown.
+        }
+      }
     }
   }
 
   async close(): Promise<void> {
-    this.manuallyClosed = true;
+    this.closed = true;
+    this.connectionGeneration += 1;
     this.clearReconnectTimer();
     this.reconnectAttempts = 0;
     await this.teardownConnection();
   }
 }
 
+export interface TargetSessionManagerOptions {
+  isKilled?: () => boolean;
+}
+
 export class TargetSessionManager {
   private readonly sessions = new Map<string, TargetSession>();
+  private readonly isKilled?: () => boolean;
+
+  constructor(options: TargetSessionManagerOptions | (() => boolean) = {}) {
+    this.isKilled = typeof options === "function" ? options : options.isKilled;
+  }
 
   getOrCreate(target: TargetConfig): TargetSession {
     let session = this.sessions.get(target.id);
     if (!session) {
-      session = new TargetSession(target);
+      session = new TargetSession(target, { isKilled: this.isKilled });
       this.sessions.set(target.id, session);
     }
     return session;
