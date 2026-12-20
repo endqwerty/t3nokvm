@@ -10,7 +10,9 @@ export type Capability =
   | "keychain"
   | "filevault"
   | "service-recovery"
-  | "virtual-display";
+  | "virtual-display"
+  | "clipboard"
+  | "power-cycle";
 
 export interface CapabilityLease {
   id: string;
@@ -33,6 +35,8 @@ const ELEVATED_CAPABILITIES = new Set<Capability>([
   "unlock-session",
   "keychain",
   "filevault",
+  "clipboard",
+  "power-cycle",
 ]);
 
 export class PolicyEngine {

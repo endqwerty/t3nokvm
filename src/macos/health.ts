@@ -121,10 +121,14 @@ export async function recoverMacServices(
 
   if (options.restartPboard ?? true) {
     const r = await exec.execShell(
-      "killall -9 pboard 2>/dev/null || true; sleep 0.5; pgrep -x pboard >/dev/null && echo OK || echo WAITING",
+      "killall -9 pboard 2>/dev/null || true; sleep 0.6; python3 -c \"import subprocess, sys; r = subprocess.run(['pbpaste'], timeout=2, capture_output=True); sys.exit(r.returncode)\" 2>/dev/null && echo PBOARD_VERIFIED_OK || echo PBOARD_STILL_DEGRADED",
       { timeoutMs: 8000 },
     );
-    recovered.push(`Restarted pboard (${r.stdout.trim() || "relaunch scheduled by launchd"})`);
+    if (r.stdout.includes("PBOARD_VERIFIED_OK")) {
+      recovered.push("Restarted pboard and verified responsiveness via pbpaste");
+    } else {
+      warnings.push("Restarted pboard, but pbpaste probe did not verify healthy within 2s");
+    }
   }
 
   if (options.restartScreenSharing) {

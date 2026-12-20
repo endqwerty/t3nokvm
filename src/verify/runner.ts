@@ -93,40 +93,50 @@ export async function runMacVerificationSuite(
     }
   }
 
-  // 2. Clipboard (pboard) hang immunity & recovery
+  // 2. Clipboard (pboard) hang immunity & recovery (destructive: pauses pboard briefly)
   if (shouldRun("pboard-hang-immunity-and-recovery")) {
     const t0 = Date.now();
-    try {
-      // Pause pboard with SIGSTOP to simulate a hung clipboard daemon (always resumed/restarted in finally!)
-      await exec.execShell("killall -STOP pboard 2>/dev/null || true", { timeoutMs: 5000 });
-      try {
-        const hungHealth = await inspectMacHealth(exec);
-        const capDuringHang = await captureScreenshot(exec, false);
-        const recovery = await recoverMacServices(exec, { restartPboard: true });
-        const afterHealth = await inspectMacHealth(exec);
-        const passed = !hungHealth.pboardHealthy && capDuringHang.byteLength > 0 && afterHealth.pboardHealthy;
-        results.push({
-          id: "pboard-hang-immunity-and-recovery",
-          title: "Clipboard (pboard) hang immunity & recovery",
-          status: passed ? "pass" : "fail",
-          durationMs: Date.now() - t0,
-          evidence:
-            `During SIGSTOP: pboardHealthy=${hungHealth.pboardHealthy}, RFB still captured ${capDuringHang.width}x${capDuringHang.height} (${capDuringHang.byteLength}B). ` +
-            `Recovery: ${recovery.recovered.join(", ")}. Post-recovery pboardHealthy=${afterHealth.pboardHealthy}.`,
-        });
-      } finally {
-        await exec.execShell("killall -CONT pboard 2>/dev/null || killall -9 pboard 2>/dev/null || true", {
-          timeoutMs: 5000,
-        });
-      }
-    } catch (err) {
+    if (!options.includeDestructive) {
       results.push({
         id: "pboard-hang-immunity-and-recovery",
         title: "Clipboard (pboard) hang immunity & recovery",
-        status: "fail",
+        status: "skipped",
         durationMs: Date.now() - t0,
-        evidence: String(err),
+        evidence: "Skipped unless --include-destructive is passed (pauses and restarts pboard).",
       });
+    } else {
+      try {
+        // Pause pboard with SIGSTOP to simulate a hung clipboard daemon (always resumed/restarted in finally!)
+        await exec.execShell("killall -STOP pboard 2>/dev/null || true", { timeoutMs: 5000 });
+        try {
+          const hungHealth = await inspectMacHealth(exec);
+          const capDuringHang = await captureScreenshot(exec, false);
+          const recovery = await recoverMacServices(exec, { restartPboard: true });
+          const afterHealth = await inspectMacHealth(exec);
+          const passed = !hungHealth.pboardHealthy && capDuringHang.byteLength > 0 && afterHealth.pboardHealthy;
+          results.push({
+            id: "pboard-hang-immunity-and-recovery",
+            title: "Clipboard (pboard) hang immunity & recovery",
+            status: passed ? "pass" : "fail",
+            durationMs: Date.now() - t0,
+            evidence:
+              `During SIGSTOP: pboardHealthy=${hungHealth.pboardHealthy}, RFB still captured ${capDuringHang.width}x${capDuringHang.height} (${capDuringHang.byteLength}B). ` +
+              `Recovery: ${recovery.recovered.join(", ")}. Post-recovery pboardHealthy=${afterHealth.pboardHealthy}.`,
+          });
+        } finally {
+          await exec.execShell("killall -CONT pboard 2>/dev/null || killall -9 pboard 2>/dev/null || true", {
+            timeoutMs: 5000,
+          });
+        }
+      } catch (err) {
+        results.push({
+          id: "pboard-hang-immunity-and-recovery",
+          title: "Clipboard (pboard) hang immunity & recovery",
+          status: "fail",
+          durationMs: Date.now() - t0,
+          evidence: String(err),
+        });
+      }
     }
   }
 
@@ -136,7 +146,7 @@ export async function runMacVerificationSuite(
     try {
       const before = await getKeychainStatus(exec);
       let evidence = `Initial keychain unlocked=${before.unlocked}, settings="${before.rawSettings}". `;
-      if (exec.target.loginPasswordRef) {
+      if (options.includeDestructive && exec.target.loginPasswordRef) {
         await exec.execShell(
           `KC=${exec.target.keychainPath.startsWith("~/") ? `"$HOME/${exec.target.keychainPath.slice(2)}"` : exec.target.keychainPath}; security lock-keychain "$KC"`,
           { timeoutMs: 6000 },

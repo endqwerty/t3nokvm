@@ -40,6 +40,16 @@ export const SecretRefSchema = z.discriminatedUnion("source", [
 
 export type SecretRef = z.infer<typeof SecretRefSchema>;
 
+export const PowerPlugConfigSchema = z.object({
+  provider: z.enum(["shelly-gen2", "tasmota", "home-assistant", "generic-http"]),
+  url: z.string().url(),
+  switchId: z.number().int().min(0).max(16).optional(),
+  entityId: z.string().optional(),
+  authTokenRef: SecretRefSchema.optional(),
+});
+
+export type PowerPlugConfig = z.infer<typeof PowerPlugConfigSchema>;
+
 export const TargetConfigSchema = z.object({
   id: z.string().min(1).regex(/^[a-zA-Z0-9._-]+$/),
   mode: z.enum(["local", "ssh"]).default("local"),
@@ -47,6 +57,10 @@ export const TargetConfigSchema = z.object({
   sshUser: z.string().optional(),
   sshPort: z.number().int().min(1).max(65535).default(22),
   sshIdentityFile: z.string().optional(),
+  sshHostKeyStrict: z.boolean().default(false),
+  macAddress: z.string().optional(),
+  wolBroadcastAddress: z.string().optional(),
+  powerPlug: PowerPlugConfigSchema.optional(),
   rfbHost: z.string().default("127.0.0.1"),
   rfbPort: z.number().int().min(1).max(65535).default(5900),
   rfbTunnelOverSsh: z.boolean().default(true),
@@ -74,6 +88,7 @@ export const T3NoKVMConfigSchema = z.object({
       mode: "local",
       host: "127.0.0.1",
       sshPort: 22,
+      sshHostKeyStrict: false,
       rfbHost: "127.0.0.1",
       rfbPort: 5900,
       rfbTunnelOverSsh: false,
