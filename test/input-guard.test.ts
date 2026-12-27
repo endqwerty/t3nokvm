@@ -26,7 +26,7 @@ it("denies CLI input when a secure field has focus without a protected lease", a
     allowed: capability === "input",
     reason: capability,
   }));
-  vi.spyOn(AuditLogger.prototype, "record").mockImplementation(() => {});
+  vi.spyOn(AuditLogger.prototype, "record").mockImplementation((event) => ({ ...event, timestamp: "2026-01-01T00:00:00.000Z" }));
   vi.mocked(prompts.detectProtectedPrompts).mockResolvedValue({
     protectedActive: false, available: true, failClosed: false, reason: "No prompt",
   });

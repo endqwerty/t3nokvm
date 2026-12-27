@@ -1,10 +1,23 @@
+import { mkdtempSync, rmSync, existsSync } from "node:fs";
 import { createServer, type Server } from "node:http";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { executePowerCycle } from "../src/power/provider.js";
 
+const state = vi.hoisted(() => ({ dir: "" }));
+vi.mock("../src/config/store.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../src/config/store.js")>(),
+  getStateDir: () => state.dir,
+}));
+
 let server: Server | null = null;
+beforeEach(() => {
+  state.dir = mkdtempSync(join(tmpdir(), "t3nokvm-power-test-"));
+});
 afterEach(async () => {
   vi.unstubAllGlobals();
+  rmSync(state.dir, { recursive: true });
   if (server) {
     await new Promise<void>((resolve) => server!.close(() => resolve()));
     server = null;
@@ -34,6 +47,7 @@ describe("Optional smart-plug power cycle providers", () => {
         .resolves.toMatchObject({ ok: true });
     }
     expect(fetch).toHaveBeenCalledTimes(6);
+    expect(existsSync(join(state.dir, "power-cooldowns.json"))).toBe(true);
   });
 
   it("sends Shelly Gen2 Switch.Set with device-side auto-return timer and enforces cooldown", async () => {
