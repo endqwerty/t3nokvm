@@ -42,20 +42,19 @@ import {
   inspectMacPowerCapabilities,
 } from "../macos/power.js";
 import {
-  detectProtectedPrompts,
   inspectActivePrompts,
-  inspectFocus,
   type FocusInspectionResult,
   type PromptInspectionResult,
 } from "../macos/prompts.js";
 import { executePowerCycle } from "../power/provider.js";
 import { sendWakeOnLan } from "../power/wol.js";
 import { AuditLogger } from "../security/audit.js";
+import { enforceInputGuard } from "../security/input-guard.js";
 import { PolicyEngine, type Capability } from "../security/policy.js";
 import { inspectTargetSecretWarnings } from "../security/secrets.js";
 import { evictRfbPool, TargetExecutor } from "../transport/target.js";
 import { runMacVerificationSuite } from "../verify/runner.js";
-import { resolveVerificationScenarioIds } from "../verify/scenarios.js";
+import { requiredVerifyCapabilities, resolveVerificationScenarioIds } from "../verify/scenarios.js";
 
 export interface CreateServerOptions {
   config?: T3NoKVMConfig;
@@ -313,80 +312,15 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
 
     const exec = new TargetExecutor(target, { poolRfb: true, allowSsh: config.allowSsh });
 
-    if (policy.isKilled() || config.policyMode === "observe") {
-      if (policy.isKilled()) {
-        evictRfbPool();
-      }
-      const earlyDecision = policy.evaluate("input", target.id);
-      audit.record({
-        actor,
-        target: target.id,
-        action,
-        capability: "input",
-        decision: "deny",
-        reason: earlyDecision.reason,
-        metadata,
-      });
-      throw new Error(`Policy denied "${action}": ${earlyDecision.reason}`);
-    }
-
-    const promptCheck = await detectProtectedPrompts(exec, options.inspectPrompts, {
-      includeButtons: false,
-    });
-    let focus: FocusInspectionResult | null = null;
-    let focusError: string | undefined;
-    let focusProtected = false;
-    if (!promptCheck.protectedActive) {
-      try {
-        focus = await (options.inspectFocus ?? inspectFocus)(exec);
-        focusProtected =
-          focus.available && (focus.isSecureTextField || focus.ownedByProtectedAuth);
-      } catch (err) {
-        focusError = err instanceof Error ? err.message : String(err);
-      }
-    }
-    const protectedActive = promptCheck.protectedActive || focusProtected;
-    const cap: Capability = protectedActive ? "protected-prompt" : "input";
-    const focusReason = focusProtected
-      ? `Protected focus detected (isSecureTextField=${Boolean(focus?.isSecureTextField)}, ownedByProtectedAuth=${Boolean(focus?.ownedByProtectedAuth)}, verifiedCodeSignature=${String(focus?.verifiedCodeSignature ?? "unknown")}).`
-      : focus
-        ? `Focus inspection did not require protected context (available=${focus.available}).`
-        : promptCheck.protectedActive
-          ? "Focus inspection skipped because a protected prompt is already active."
-          : `Focus inspection failed (${focusError ?? "unavailable"}).`;
-    const reason = `${promptCheck.reason} ${focusReason}`;
-    const fullMeta = {
-      ...metadata,
-      protectedContext: protectedActive,
-      promptInspectionAvailable: promptCheck.available,
-      promptFailClosed: promptCheck.failClosed,
-      focusProtected,
-      focusInspectionAvailable: focus?.available ?? false,
-    };
-
-    const decision = policy.evaluate(cap, target.id);
-    if (!decision.allowed) {
-      audit.record({
-        actor,
-        target: target.id,
-        action,
-        capability: cap,
-        decision: "deny",
-        reason: `${decision.reason} [${reason}]`,
-        metadata: fullMeta,
-      });
-      throw new Error(`Policy denied "${action}": ${decision.reason}`);
-    }
-
-    audit.record({
-      actor,
-      target: target.id,
+    if (policy.isKilled()) evictRfbPool();
+    const { protectedActive } = await enforceInputGuard(
+      {
+        actor, exec, policy, policyMode: config.policyMode, audit,
+        inspectPrompts: options.inspectPrompts, inspectFocus: options.inspectFocus,
+      },
       action,
-      capability: cap,
-      decision: "allow",
-      reason: `${decision.reason} [${reason}]`,
-      metadata: fullMeta,
-    });
+      metadata,
+    );
 
     return { config, exec, audit, policy, protectedActive };
   }
@@ -853,22 +787,12 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
         scenarioIds: selectedScenarioIds,
       };
       const { exec } = guard("protected-prompt", "mac_verify_prompts", target, verifyMeta);
-      if (selectedScenarioIds.includes("virtual-display-headless")) {
-        guard("virtual-display", "mac_verify_prompts", target, verifyMeta);
-      }
-      if (
-        includeDestructive &&
-        selectedScenarioIds.includes("pboard-hang-immunity-and-recovery")
-      ) {
-        guard("service-recovery", "mac_verify_prompts", target, verifyMeta);
-      }
-      if (includeDestructive && exec.target.loginPasswordRef) {
-        if (selectedScenarioIds.includes("keychain-status-unlock-and-hardening")) {
-          guard("keychain", "mac_verify_prompts", target, verifyMeta);
-        }
-        if (selectedScenarioIds.includes("lock-screen-capture-and-unlock")) {
-          guard("unlock-session", "mac_verify_prompts", target, verifyMeta);
-        }
+      for (const cap of requiredVerifyCapabilities(
+        selectedScenarioIds,
+        Boolean(includeDestructive),
+        Boolean(exec.target.loginPasswordRef),
+      )) {
+        if (cap !== "protected-prompt") guard(cap, "mac_verify_prompts", target, verifyMeta);
       }
       const outDir =
         requestedOutDir ?? resolveSafeVerificationOutputDir(undefined, exec.target.id);

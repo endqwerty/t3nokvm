@@ -46,22 +46,25 @@ import { getFileVaultStatus, unlockPrebootFileVaultOverSsh } from "./macos/filev
 import { inspectMacHealth, recoverMacServices } from "./macos/health.js";
 import { getKeychainStatus, hardenHeadlessKeychain, unlockKeychain } from "./macos/keychain.js";
 import { inspectMacPowerCapabilities } from "./macos/power.js";
-import { detectProtectedPrompts } from "./macos/prompts.js";
 import { startStdioMcpServer } from "./mcp/server.js";
 import { sendWakeOnLan } from "./power/wol.js";
 import { AuditLogger } from "./security/audit.js";
+import { enforceInputGuard } from "./security/input-guard.js";
 import {
   ALL_CAPABILITIES,
   MAX_LEASE_MINUTES,
   PolicyEngine,
   parseScopedCapabilities,
-  readOwnerSigningKey,
   type Capability,
 } from "./security/policy.js";
-import { inspectTargetSecretWarnings } from "./security/secrets.js";
+import { inspectTargetSecretWarnings, readSecretFile } from "./security/secrets.js";
 import { evictRfbPool, TargetExecutor } from "./transport/target.js";
 import { runMacVerificationSuite } from "./verify/runner.js";
-import { VERIFICATION_SCENARIOS } from "./verify/scenarios.js";
+import {
+  requiredVerifyCapabilities,
+  resolveVerificationScenarioIds,
+  VERIFICATION_SCENARIOS,
+} from "./verify/scenarios.js";
 
 const OWNER_AUTH_HELPER_PATH = "/usr/local/bin/t3nokvm-macos";
 
@@ -116,7 +119,12 @@ function isPemAuthMaterial(raw: string): boolean {
 
 function verifyOwnerAuthToken(token: string | undefined, ownerAuthTokenFile: string | undefined): boolean {
   if (!token || !ownerAuthTokenFile) return false;
-  const expected = readOwnerSigningKey(ownerAuthTokenFile);
+  let expected: string;
+  try {
+    expected = readSecretFile(ownerAuthTokenFile, "owner auth token").trim();
+  } catch {
+    return false;
+  }
   if (!expected) return false;
   if (isPemAuthMaterial(expected)) return false;
   const a = Buffer.from(token.trim(), "utf8");
@@ -619,52 +627,11 @@ export async function runCli(argv: string[], io: CliRuntimeIo = {}): Promise<voi
     action: string,
     metadata?: Record<string, unknown>,
   ): Promise<{ protectedActive: boolean }> => {
-    if (policy.isKilled() || config.policyMode === "observe") {
-      const early = policy.evaluate("input", target.id);
-      audit.record({
-        actor: "t3nokvm-cli",
-        target: target.id,
-        action,
-        capability: "input",
-        decision: "deny",
-        reason: early.reason,
-        metadata,
-      });
-      throw new Error(`Policy denied "${action}": ${early.reason}`);
-    }
-    const promptCheck = await detectProtectedPrompts(exec, undefined, {
-      includeButtons: false,
-    });
-    const capability: Capability = promptCheck.protectedActive ? "protected-prompt" : "input";
-    const fullMetadata = {
-      ...metadata,
-      protectedContext: promptCheck.protectedActive,
-      promptInspectionAvailable: promptCheck.available,
-      promptFailClosed: promptCheck.failClosed,
-    };
-    const decision = policy.evaluate(capability, target.id);
-    if (!decision.allowed) {
-      audit.record({
-        actor: "t3nokvm-cli",
-        target: target.id,
-        action,
-        capability,
-        decision: "deny",
-        reason: `${decision.reason} [${promptCheck.reason}]`,
-        metadata: fullMetadata,
-      });
-      throw new Error(`Policy denied "${action}": ${decision.reason}`);
-    }
-    audit.record({
-      actor: "t3nokvm-cli",
-      target: target.id,
+    return enforceInputGuard(
+      { actor: "t3nokvm-cli", exec, policy, policyMode: config.policyMode, audit },
       action,
-      capability,
-      decision: "allow",
-      reason: `${decision.reason} [${promptCheck.reason}]`,
-      metadata: fullMetadata,
-    });
-    return { protectedActive: promptCheck.protectedActive };
+      metadata,
+    );
   };
 
   if (cmd === "doctor" || cmd === "status") {
@@ -875,16 +842,21 @@ export async function runCli(argv: string[], io: CliRuntimeIo = {}): Promise<voi
 
   if (cmd === "verify") {
     const outDir = flags.get("out") ?? `./verify-reports/${target.id}-${Date.now()}`;
-    const scenarioIds = flags.has("scenarios")
-      ? flags.get("scenarios")!.split(",").map((s) => s.trim())
-      : undefined;
-    enforcePolicy("protected-prompt", "verify", {
-      includeDestructive: flags.get("include-destructive") === "true",
+    const scenarioIds = resolveVerificationScenarioIds(
+      flags.has("scenarios") ? flags.get("scenarios")!.split(",").map((s) => s.trim()) : undefined,
+    );
+    const includeDestructive = flags.get("include-destructive") === "true";
+    const verifyMeta = { includeDestructive, scenarioIds };
+    for (const cap of requiredVerifyCapabilities(
       scenarioIds,
-    });
+      includeDestructive,
+      Boolean(target.loginPasswordRef),
+    )) {
+      enforcePolicy(cap, "verify", verifyMeta);
+    }
     const { report, jsonPath, markdownPath } = await runMacVerificationSuite(exec, {
       outputDir: outDir,
-      includeDestructive: flags.get("include-destructive") === "true",
+      includeDestructive,
       scenarioIds,
     });
     stdout(`Verification report written to:\n- ${markdownPath}\n- ${jsonPath}\n`);

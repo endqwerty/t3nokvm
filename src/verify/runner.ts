@@ -56,12 +56,16 @@ function pngByteDiffRatio(a: Buffer, b: Buffer): number {
   return diff / Math.max(a.length, b.length);
 }
 
+function writeArtifact(path: string, data: string | Buffer): void {
+  writeFileSync(path, data, { flag: "wx", mode: 0o600 });
+}
+
 export async function runMacVerificationSuite(
   exec: TargetExecutor,
   options: RunVerifyOptions,
 ): Promise<{ report: VerificationReport; jsonPath: string; markdownPath: string }> {
   const selectedIds = resolveVerificationScenarioIds(options.scenarioIds);
-  mkdirSync(options.outputDir, { recursive: true });
+  mkdirSync(options.outputDir, { recursive: true, mode: 0o700 });
   const health = await inspectMacHealth(exec);
   const filter = new Set(selectedIds);
   const results: ScenarioResult[] = [];
@@ -74,7 +78,7 @@ export async function runMacVerificationSuite(
     try {
       const cap = await captureScreenshot(exec, false);
       const pngPath = join(options.outputDir, "01-baseline-rfb.png");
-      writeFileSync(pngPath, Buffer.from(cap.pngBase64, "base64"));
+      writeArtifact(pngPath, Buffer.from(cap.pngBase64, "base64"));
       results.push({
         id: "rfb-capture-and-baseline-ui",
         title: "Baseline RFB capture & standard app click",
@@ -218,7 +222,7 @@ export async function runMacVerificationSuite(
         const beforeCap = await captureScreenshot(exec, false);
         const beforePng = Buffer.from(beforeCap.pngBase64, "base64");
         const pngFile = join(options.outputDir, `04-security-agent-${backend}-before.png`);
-        writeFileSync(pngFile, beforePng);
+        writeArtifact(pngFile, beforePng);
         artifacts.push(pngFile);
 
         if (!saPrompt) {
@@ -329,7 +333,7 @@ export async function runMacVerificationSuite(
         const lockedHealth = await inspectMacHealth(exec);
         const lockCap = await captureScreenshot(exec, false);
         const lockPng = join(options.outputDir, "06-lock-screen.png");
-        writeFileSync(lockPng, Buffer.from(lockCap.pngBase64, "base64"));
+        writeArtifact(lockPng, Buffer.from(lockCap.pngBase64, "base64"));
 
         const unlockAction = await performBrokeredUnlock(exec, { wakeDisplay: true });
         await new Promise((r) => setTimeout(r, 2500));
@@ -441,8 +445,8 @@ export async function runMacVerificationSuite(
 
   const jsonPath = join(options.outputDir, "report.json");
   const markdownPath = join(options.outputDir, "report.md");
-  writeFileSync(jsonPath, JSON.stringify(report, null, 2) + "\n");
-  writeFileSync(markdownPath, formatReportMarkdown(report));
+  writeArtifact(jsonPath, JSON.stringify(report, null, 2) + "\n");
+  writeArtifact(markdownPath, formatReportMarkdown(report));
 
   return { report, jsonPath, markdownPath };
 }
