@@ -12,7 +12,7 @@
 On the MacBook / Mac mini you want to manage:
 
 1. Open **System Settings > General > Sharing**:
-   - Turn **Remote Login** (SSH) **ON** (allow your user account).
+   - For remote targets only, turn **Remote Login** (SSH) **ON** (allow your user account).
    - Turn **Screen Sharing** **ON** (macOS's native RFB Type 30 Diffie-Hellman auth works with your macOS username and password, with no insecure legacy VNC password required).
 2. Run the bootstrap script from this repo on the Mac:
    ```bash
@@ -30,6 +30,12 @@ Build and link `t3nokvm` once (`npm ci` builds `dist/`, `npm link` puts `t3nokvm
 ```bash
 npm ci && npm link
 ```
+
+For local use, run `t3nokvm init --target macbook --host 127.0.0.1 --policy owner-approved` and skip the remote setup below.
+
+### Remote setup
+
+SSH is off by default. Remote targets and FileVault pre-boot unlock require explicit owner opt-in. After initialization, the owner can set the top-level `"allowSsh": true` in `~/.config/t3nokvm/config.json`. A value in `/var/db/t3nokvm/policy.json` takes precedence. New root policies pin it to false. The installer preserves existing policies.
 
 `t3nokvm` signs in to the Mac with an SSH key. Add yours once, which also saves the Mac's host key (`ssh-keygen` makes a key if you have none):
 
@@ -101,38 +107,20 @@ In T3 Code, register it via `t3_mcp_server_update` (or your T3 Code MCP settings
 
 ---
 
-## Step 4: Live Web KVM & Owner Approval Console (Loopback-Only by Default)
+## Step 4: Owner controls
 
-Launch the built-in zero-dependency web console from an interactive terminal to view and click the Mac screen directly inside T3 Code's preview panel, grant scoped per-capability leases, heal `pboard`, and engage the instant Kill Switch:
-
-```bash
-t3nokvm ui --target macbook --port 4777
-```
-
-The console binds to loopback (`127.0.0.1`, `::1`, or `localhost`) by default and refuses plain HTTP on non-loopback interfaces unless `--unsafe-allow-non-loopback` is explicitly passed. To reach the console remotely from another workstation or phone, tunnel over SSH or publish over HTTPS via Tailscale Serve:
-
-```bash
-# Option A: SSH local port forwarding from your laptop
-ssh -L 4777:127.0.0.1:4777 youruser@workstation
-
-# Option B: Tailscale Serve HTTPS (keeps t3nokvm bound to 127.0.0.1)
-tailscale serve --https=443 http://127.0.0.1:4777
-```
-
-When launching `t3nokvm ui` from a non-interactive script/service, stdout token printing is blocked to avoid casual token scraping; pass `--token-file /path/to/ui.token` (written with mode `0600` on POSIX; Windows relies on user ACLs) instead. Honest limit: TTY detection is not a security boundary against a local process that can allocate a PTY; use separate OS user accounts for untrusted agents. The owner cookie is `HttpOnly; SameSite=Strict` and only gets `Secure` when HTTPS cookie mode is explicitly configured, so only publish the console over Tailscale Serve HTTPS (not plain HTTP).
-
+Use the CLI for grants and the kill switch. This build has no HTTP server or web console.
 You can also install the bundled T3 Code agent skill from `skills/t3nokvm/SKILL.md` so agents automatically follow the verified unblock loop.
 
 ---
 
 ## Step 5: Choose How Much Your Agent Asks
 
-Each Mac has its own policy mode. `init` asks once for a new Mac, and you can change it at any time:
+Use the CLI to set or inspect the mode for a Mac.
 
 ```bash
-t3nokvm policy full-access --target mini        # the agent does everything without asking
 t3nokvm policy owner-approved --target macbook  # the agent needs a lease for anything that changes the Mac
-t3nokvm policy --target mini                    # show the current mode
+t3nokvm policy --target macbook                    # show the current mode
 ```
 
 | Mode | What agents may do without asking |
@@ -144,15 +132,14 @@ t3nokvm policy --target mini                    # show the current mode
 
 In every mode the agent never sees your password, your Mac password is only typed into the Lock Screen or a verified macOS prompt, `t3nokvm kill` stops everything, and actions are logged.
 
-- Switching a Mac to `full-access` needs an interactive terminal (plus Touch ID when `t3nokvm-macos` is installed on the controller), like `grant` does. After that nothing asks.
-- `full-access` was called `autonomous-lab` before 2026-12-23. The old name still works.
+- `full-access` skips scoped grants. Older configurations that say `autonomous-lab` select the same mode. Use `owner-approved` for scoped grants. SSH still requires explicit permission.
 - With the root-owned policy from `install-owner-boundary.sh`, the mode in `/var/db/t3nokvm/policy.json` applies to every Mac and per-Mac modes are ignored.
 
 ### Leases and the kill switch
 
 In the default `owner-approved` policy mode:
 - Agents can always call read-only tools (`mac_status`, `mac_screenshot`, `mac_inspect_prompts`).
-- Any mutating or protected action (`mac_click`, `mac_move`, `mac_scroll`, `mac_drag`, `mac_type`, `mac_key`, `mac_unlock_session`, `mac_app_login`, `mac_keychain_unlock`, `mac_filevault_unlock`) is **denied** until you grant a scoped, time-boxed lease locally from an interactive terminal (with Touch ID / macOS owner auth when `t3nokvm-macos` is installed; non-interactive owner automation uses a separate root-owned owner auth token file, never the signing key). Web UI `/api/grant` and `/api/unkill` require the owner session token/cookie and do not prompt for Touch ID.
+- Any mutating or protected action (`mac_click`, `mac_move`, `mac_scroll`, `mac_drag`, `mac_type`, `mac_key`, `mac_unlock_session`, `mac_app_login`, `mac_keychain_unlock`, `mac_filevault_unlock`) is **denied** until you grant a scoped, time-boxed lease locally from an interactive terminal (with Touch ID / macOS owner auth when `t3nokvm-macos` is installed; non-interactive owner automation uses a separate root-owned owner auth token file, never the signing key).
 - Honest warning: `standard` policy mode allows raw `input` (keyboard/mouse) without a lease, which can drive Spotlight or Terminal; use `owner-approved` for autonomous agents.
 
 ```bash
@@ -162,7 +149,7 @@ t3nokvm grant --target macbook --cap protected-prompt,unlock-session --minutes 1
 # Revoke all active leases immediately
 t3nokvm revoke
 
-# Emergency kill switch (blocks ALL MCP/CLI/UI actions, including observe, and writes the root-owned system KILL when permitted)
+# Emergency kill switch (blocks ALL MCP/CLI actions, including observe, and writes the root-owned system KILL when permitted)
 t3nokvm kill --reason "Manual takeover"
 t3nokvm unkill
 ```

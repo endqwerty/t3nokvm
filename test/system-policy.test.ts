@@ -1,4 +1,4 @@
-import { chmodSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { readFileSync, chmodSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -16,6 +16,20 @@ afterEach(() => {
 });
 
 const POLICY = JSON.stringify({ version: 1, policyMode: "observe" });
+
+it("keeps SSH off unless the owner opts in", () => {
+  expect(T3NoKVMConfigSchema.parse({}).allowSsh).toBe(false);
+  const enabled = T3NoKVMConfigSchema.parse({ allowSsh: true });
+  expect(enabled.allowSsh).toBe(true);
+  expect(applySystemPolicy(enabled, SystemPolicyConfigSchema.parse({ allowSsh: false })).allowSsh).toBe(false);
+  expect(applySystemPolicy(enabled, SystemPolicyConfigSchema.parse({})).allowSsh).toBe(true);
+});
+
+it("installs a root policy that disables SSH", () => {
+  const installer = readFileSync(new URL("../scripts/install-owner-boundary.sh", import.meta.url), "utf8");
+  const template = installer.split('cat > "${TMP_POLICY}" <<EOF\n')[1]!.split("\nEOF")[0]!;
+  expect(JSON.parse(template).allowSsh).toBe(false);
+});
 
 it("does not let a mode set for one Mac loosen the root-owned policy", () => {
   const config = T3NoKVMConfigSchema.parse({

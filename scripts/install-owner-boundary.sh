@@ -181,6 +181,7 @@ if [ ! -e "${POLICY_FILE}" ]; then
 {
   "version": 1,
   "policyMode": "owner-approved",
+  "allowSsh": false,
   "leasesFile": "${LEASES_FILE}",
   "ownerKeyFile": "${KEY_FILE}",
   "ownerPublicKeyFile": "${PUB_FILE}",

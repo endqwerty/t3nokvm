@@ -563,7 +563,9 @@ export async function runCli(argv: string[], io: CliRuntimeIo = {}): Promise<voi
       );
     }
     stdout(describeSecretRef(loginPasswordRef, "Mac password", platform));
-    if (mode === "ssh") {
+    if (mode === "ssh" && !loadConfig().allowSsh) {
+      stdout("SSH is disabled. Remote targets require the owner to set allowSsh to true in the effective policy.");
+    } else if (mode === "ssh") {
       stdout(
         `t3nokvm signs in with an SSH key. If you have not set one up, run \`ssh-copy-id ${user ? `${user}@` : ""}${host}\`. Then check everything with \`t3nokvm doctor\`.`,
       );

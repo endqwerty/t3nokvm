@@ -80,6 +80,7 @@ describe("CLI init on Windows controllers", () => {
     });
     const cfg = loadConfig();
     expect(cfg.targets["mac"]?.sshUser).toBe("omar");
+    expect(out.join("\n")).toContain("allowSsh");
     expect(cfg.targets["mac"]?.rfbUsername).toBe("omar");
     const text = out.join("\n");
     expect(text).toContain('Using local username "omar"');

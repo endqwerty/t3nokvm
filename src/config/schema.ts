@@ -140,7 +140,7 @@ export const T3NoKVMConfigSchema = z.object({
   version: z.literal(1).default(1),
   defaultTarget: z.string().default("local"),
   policyMode: PolicyModeSchema.default("owner-approved"),
-  allowSsh: z.boolean().default(true),
+  allowSsh: z.boolean().default(false),
   killSwitchFile: SafePathSchema.optional(),
   systemKillSwitchFile: SafePathSchema.optional(),
   ownerKeyFile: SafePathSchema.optional(),

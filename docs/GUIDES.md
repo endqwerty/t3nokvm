@@ -22,7 +22,7 @@ What it does not do:
 
 ## Help a relative with their Mac
 
-Your agent works on their Mac while they watch the pointer move, and you can follow along on your phone.
+Your agent works on their Mac while they watch the pointer move.
 
 **Once, on their Mac:**
 1. Install Tailscale and add the Mac to your network, so nothing is open to the internet.
@@ -32,13 +32,6 @@ Your agent works on their Mac while they watch the pointer move, and you can fol
 
 Use the account they are logged in to. With any other account, macOS opens a separate desktop that they cannot see.
 
-**Each time:**
-
-```bash
-t3nokvm ui --target mum
-tailscale serve --https=443 http://127.0.0.1:4777
-```
-
-Open the Tailscale address on your phone to watch, approve what the agent asks for, or stop it with the kill switch.
+**Each time** use the owner CLI to grant only the requested capabilities. Run `t3nokvm kill` to stop the session.
 
 Before you start, agree on it with them: you store their Mac password, and you can see their screen whenever both settings are on. They can end it at any time by turning off Screen Sharing and Remote Login.

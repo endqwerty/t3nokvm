@@ -4,11 +4,9 @@
 
 [Quick Start](#quick-start) · [Live Test Matrix](docs/PROMPT_MATRIX.md) · [T3 Code Setup](docs/T3_CODE_SETUP.md) · [Architecture](docs/ARCHITECTURE.md) · [Security](SECURITY.md)
 
-`t3nokvm` replaces a $100 USB-C hardware KVM for remote macOS machines running AI coding agents. It integrates directly with T3 Code (and any MCP client) over standard stdio MCP, with an authenticated local Web KVM console that opens right inside T3 Code's preview panel or on your phone.
+This Mac build supports the CLI and MCP over stdio. It has no web console. SSH is off by default, including pre-boot FileVault access.
 
 You keep SIP and FileVault enabled, install zero third-party kernel drivers, and never expose your macOS password to any model.
-
-![t3nokvm Web KVM console showing a remote Mac desktop with owner approval controls](assets/console.png)
 
 ## What you get
 
@@ -16,14 +14,13 @@ You keep SIP and FileVault enabled, install zero third-party kernel drivers, and
 - **Brokered unlocks:** agents call `mac_unlock_session` / `mac_keychain_unlock` and never see the password (Keychain, `0600` file, or 1Password).
 - **App logins:** save a password for one Mac app, and `mac_app_login` types it only into the app with that code signature.
 - **Permission testing:** `t3nokvm test-permissions` presses Don't Allow and then Allow on every prompt your app opens, checks what macOS recorded, and saves a report. SIP stays on.
-- **Streaming Web KVM** with pointer, drag, scroll, keyboard and clipboard, inside T3 Code's preview panel or on your phone.
 - **Survives a hung `pboard`:** open sessions keep working, new ones report it within seconds and point to `t3nokvm recover`, and an optional watchdog restarts a frozen `pboard` in about 4 to 5 seconds.
 - **Disconnect without re-locking**, plus a persistent 4K HiDPI headless display (no HDMI dummy plug).
 - **FileVault, power and wake:** `fdesetup authrestart`, pre-boot SSH unlock on macOS 26+, Wake-on-LAN, and optional smart-plug power cycling.
 - **Auto-reconnect** with exponential backoff after Wi-Fi or SSH drops, plus optional Wi-Fi self-heal.
-- **You choose how much it asks:** approve time-boxed leases (the default), or give your agent `full-access` to a Mac once and never be asked again. Either way there is an instant kill switch and a redacting audit log.
+- **Owner controls.** The default `owner-approved` mode requires time-limited grants for changes. The legacy name `autonomous-lab` means `full-access`, which skips leases. Neither mode enables SSH.
 
-**Trust in three lines.** Every input action fails closed and escalates when a protected prompt is on screen or inspection is unavailable. Brokered passwords are typed only after the Lock Screen or a `SecCode`-verified Apple auth field is confirmed, and the Web KVM binds to loopback by default. Read [SECURITY.md](SECURITY.md) for the threat model and [docs/PROMPT_MATRIX.md](docs/PROMPT_MATRIX.md) for the live test evidence.
+**Trust in three lines.** Every input action fails closed and escalates when a protected prompt is on screen or inspection is unavailable. Brokered passwords are typed only after the Lock Screen or a `SecCode`-verified Apple auth field is confirmed. Read [SECURITY.md](SECURITY.md) for the threat model and [docs/PROMPT_MATRIX.md](docs/PROMPT_MATRIX.md) for the live test evidence.
 
 ## Verified live on macOS 15.7.4 Sequoia (SIP + FileVault ON)
 
@@ -47,8 +44,8 @@ See [docs/PROMPT_MATRIX.md](docs/PROMPT_MATRIX.md) for full empirical notes and 
 
 `t3nokvm` is explicit about OS privilege boundaries (full breakdown in [SECURITY.md](SECURITY.md) and [docs/SECURITY.md](docs/SECURITY.md)):
 
-- **Same-user mode (default quick start):** Protects against accidental or prompt-injected MCP tool misuse (fail-closed prompt escalation, `SecCode`-verified AX focus before typing passwords, zero-argv Keychain unlock, RFB Type 30 anti-downgrade, strict SSH host keys, loopback-only Web KVM). Honest limits: an agent with arbitrary shell access under the same OS UID shares that user's file permissions, and `standard` policy mode permits raw input actions without any lease (avoid `standard` for autonomous agents).
-- **Separated owner boundary (recommended for autonomous agents):** Run `sudo ./scripts/install-owner-boundary.sh` to create root-owned `/var/db/t3nokvm` containing root-owned `policy.json` (pins `policyMode`, key, lease, audit, and kill-switch paths), `0400` Ed25519 `owner.key`, `0644` `owner.pub`, Ed25519-signed `leases.json` (legacy HMAC-SHA256 only when a raw non-PEM key is configured), and root-owned `/var/db/t3nokvm/KILL`; run the agent under a separate unprivileged OS user. CLI `grant` / `unkill` require owner auth (interactive TTY plus Touch ID/device password via `t3nokvm-macos authorize-owner` when installed, or a separate root-owned owner auth token file); Web UI `grant` / `unkill` require the owner session token/cookie. Tampered or unsigned leases fail closed.
+- **Same-user mode (default quick start):** Protects against accidental or prompt-injected MCP tool misuse (fail-closed prompt escalation, `SecCode`-verified AX focus before typing passwords, zero-argv Keychain unlock, RFB Type 30 anti-downgrade, strict SSH host keys). Honest limits: an agent with arbitrary shell access under the same OS UID shares that user's file permissions, and `standard` policy mode permits raw input actions without any lease (avoid `standard` for autonomous agents).
+- **Separated owner boundary (recommended for autonomous agents):** Run `sudo ./scripts/install-owner-boundary.sh` to create root-owned `/var/db/t3nokvm` containing root-owned `policy.json` (pins `policyMode`, key, lease, audit, and kill-switch paths), `0400` Ed25519 `owner.key`, `0644` `owner.pub`, Ed25519-signed `leases.json` (legacy HMAC-SHA256 only when a raw non-PEM key is configured), and root-owned `/var/db/t3nokvm/KILL`; run the agent under a separate unprivileged OS user. CLI `grant` / `unkill` require owner auth (interactive TTY plus Touch ID/device password via `t3nokvm-macos authorize-owner` when installed, or a separate root-owned owner auth token file). Tampered or unsigned leases fail closed.
 - **Physical out-of-band hardware KVM:** Still needed if you require isolation independent of the target Mac's OS and network stack (dead Wi-Fi/Ethernet, Recovery Mode `1TR`, or cold-boot FileVault on macOS 15 or older).
 
 ## Honest limits vs. a $100 USB-C hardware KVM
@@ -65,18 +62,16 @@ On **current Apple Silicon Macs (macOS 26 Tahoe and macOS 27 Golden Gate)**, App
 
 ## Quick Start
 
-On the controller machine (the one running T3 Code):
+For a local Mac, run the following in this patched checkout. For a remote Mac, see the [SSH opt-in instructions](docs/T3_CODE_SETUP.md).
 
 ```bash
-git clone https://github.com/omaribrahim6/t3nokvm.git
-cd t3nokvm
 npm ci && npm link
 ```
 
 `npm ci` builds `dist/` and `npm link` puts `t3nokvm` on your PATH. If you skip `npm link`, run `node dist/cli.js` wherever these steps say `t3nokvm`.
 
 1. **Bootstrap the target Mac** (once, physically as owner):
-   Enable **System Settings > General > Sharing > Remote Login** and **Screen Sharing**, then run this on the Mac:
+   Enable **System Settings > General > Sharing > Screen Sharing**, then run this on the Mac:
    ```bash
    ./scripts/setup-macos-host.sh
    ```
@@ -84,18 +79,13 @@ npm ci && npm link
 
 2. **Configure a target and run `doctor`** (back on the controller):
    ```bash
-   ssh-copy-id <mac-username>@<mac-ip>     # t3nokvm signs in with your SSH key (ssh-keygen makes one)
-   t3nokvm init --target mac --host <mac-ip> --user <mac-username>
-   t3nokvm doctor --target mac
+   t3nokvm init --target mac --host 127.0.0.1 --policy owner-approved
    ```
-   `init` asks once whether your agent may do everything on this Mac without asking you. Change it any time with `t3nokvm policy full-access` or `t3nokvm policy owner-approved`; each Mac has its own setting.
+   Follow the password storage instructions printed by `init`. Then run `t3nokvm doctor --target mac` to check the connection.
 
-   `init` also prints a command that saves your Mac password for t3nokvm. Run it before `doctor`, which signs in to the Mac to check that everything works.
-
-3. **Connect to T3 Code (MCP + Live Web Console):**
+3. **Connect to T3 Code over stdio.**
    ```bash
    t3nokvm print-t3-config                 # Register stdio MCP server in T3 Code
-   t3nokvm ui --target mac --port 4777     # Open printed /?token=... URL in T3 preview
    ```
 
 4. **Verify on your own Mac:**
