@@ -21,8 +21,8 @@ You keep SIP and FileVault enabled, install zero third-party kernel drivers, and
 - **Owner controls.** The default `owner-approved` mode requires time-limited grants for changes. The legacy name `autonomous-lab` means `full-access`, which skips leases. Neither mode enables SSH.
 
 **Trust in three lines.** Every input action fails closed and escalates when a protected prompt is on screen or inspection is unavailable. Brokered passwords are typed only after the Lock Screen or a `SecCode`-verified Apple auth field is confirmed. Read [SECURITY.md](SECURITY.md) for the threat model and [docs/PROMPT_MATRIX.md](docs/PROMPT_MATRIX.md) for the live test evidence.
+
 ## Upstream hardware results on macOS 15.7.4 Sequoia (SIP + FileVault ON)
-## Verified live on macOS 15.7.4 Sequoia (SIP + FileVault ON)
 
 Tested on an Apple Silicon M4 MacBook Air (`Mac16,12`) controlled remotely from Windows over SSH-tunneled Apple RFB Type 30, with zero hardware KVM and zero third-party drivers:
 

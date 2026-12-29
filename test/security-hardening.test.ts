@@ -50,6 +50,7 @@ describe("Security Hardening Audit Regressions", () => {
     const config = T3NoKVMConfigSchema.parse({
       defaultTarget: "mac",
       policyMode: "standard",
+      allowSsh: true,
       killSwitchFile: join(dir, "KILL"),
       auditLogFile: join(dir, "audit.jsonl"),
       leasesFile: join(dir, "leases.json"),
