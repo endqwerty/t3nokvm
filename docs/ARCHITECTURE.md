@@ -23,8 +23,10 @@
                                 pmset/systemsetup, Wake-on-LAN, optional smart plug)
 ```
 
-### Why Persistent Incremental RFB Matters
-- `RfbPool` (`src/transport/rfb-pool.ts`) manages RFB connections for `t3nokvm mcp`: one connection per target, actions one at a time, a one-pixel round trip before each reuse and after each action's input. It closes after 2 idle minutes, within 500ms of the kill switch, on a configuration change, and when the MCP client disconnects. CLI commands and `mac_verify_prompts` still use one-shot connections.
+### RFB connection reuse
+`RfbPool` in [rfb-pool.ts](../src/transport/rfb-pool.ts) runs MCP actions one at a time per target. Before reusing a connection, it checks that the target configuration still matches and the Mac responds. If either check fails, it opens a new connection for that action. If an action fails, the pool closes the connection and returns the error. The next action starts a new connection. The pool never replays failed input.
+
+The pool closes idle connections after two minutes and checks the kill switch every 500 ms. CLI commands and `mac_verify_prompts` use one-shot connections.
 
 ---
 
@@ -41,7 +43,7 @@
 - Runs a `DispatchSourceTimer` with its first probe 1 second after startup and then every 2 seconds, probing `pbpaste` in an isolated subprocess with a 500ms timeout.
 - After 2 consecutive probe failures, restarts `pboard` (`killall -9 pboard`), sleeps 0.6s, and verifies recovery with a 1s post-probe. Recovery typically takes roughly 4 to 5 seconds from freeze; there is no 2-second guarantee.
 - Optionally retains a LaunchAgent-owned `CGVirtualDisplay` (`3840x2160` 4K HiDPI) inside the active Aqua session (`WITH_VIRTUAL_DISPLAY=true`).
-- Optionally monitors default gateway reachability (`WITH_WIFI_HEAL=true` / `--wifi-heal`) and bounces the detected macOS Wi-Fi interface (`networksetup -setairportpower <dev> off/on`) after sustained connectivity loss (default 15 misses / ~30s, 120s cooldown), paired with bounded exponential-backoff RFB auto-reconnect (`1s -> 15s`) in `TargetSession`.
+- The optional Wi-Fi watchdog (`WITH_WIFI_HEAL=true` or `--wifi-heal`) restarts the Wi-Fi interface after sustained loss of gateway connectivity. It runs independently of the MCP connection pool.
 
 ---
 

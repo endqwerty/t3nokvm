@@ -15,7 +15,7 @@ A hardware KVM sees pixels. t3nokvm also knows which process is asking, checks i
 | 3 | **Native app logins** | A password manager for Mac apps that matches on code signature the way browser ones match on URL. | One secret per app, bound to the app's signature, typed only into that app's focused password field. |
 | 4 | **macOS prompt changelog** | Apple changes prompts between releases without documenting it. | Run idea 2 on each macOS version and compare the reports. |
 | 5 | **Never type your Mac password again** | Password-stealing malware on macOS shows fake password dialogs. An owner who lets the broker do all the typing has no habit left to exploit. | Mostly packaging: the broker already refuses look-alike dialogs. |
-| 6 | **Family tech support** | An agent fixes a relative's Mac while they watch. | Mostly packaging: a setup guide over Tailscale and the web console on a phone. |
+| 6 | **Family tech support** | An agent fixes a relative's Mac while they watch. | See the [remote setup guide](T3_CODE_SETUP.md) for owner-approved access over Tailscale. |
 
 **Status on 2026-12-23:** all six are built and waiting for review. Ideas 2, 3 and 4 ran on GitHub's Macs with macOS 15.8.3 and 26.7.3, not yet on a personal Mac. Permission prompts that only System Settings can allow, such as Screen Recording, are reported but not switched on. Location and Notifications prompts are not covered.
 
