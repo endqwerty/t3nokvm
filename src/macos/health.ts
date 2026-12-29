@@ -1,9 +1,7 @@
-import {
-  isLocalExecutable,
-  shellQuote,
-  targetConnectionFingerprint,
-  type TargetExecutor,
-} from "../transport/target.js";
+import type { TargetConfig } from "../config/schema.js";
+import { runAsAdmin } from "./admin.js";
+import { SCREEN_LOCKED_TEST, SCREEN_LOCK_STATE } from "./session.js";
+import { withDeadline, shellQuote, isLocalExecutable, targetConnectionFingerprint, type TargetExecutor } from "../transport/target.js";
 
 export interface MacHealthReport {
   hostname: string;
@@ -22,6 +20,18 @@ export interface MacHealthReport {
   issues: string[];
 }
 
+function sshFailureAdvice(target: TargetConfig, stderr: string): string {
+  const port = target.sshPort === 22 ? "" : `-p ${target.sshPort} `;
+  const login = `${port}${target.sshUser ? `${target.sshUser}@` : ""}${target.host}`;
+  if (/Host key verification failed/i.test(stderr)) {
+    return `Run \`ssh ${login}\` once to check and save the Mac's host key.`;
+  }
+  if (/Permission denied/i.test(stderr)) {
+    return `t3nokvm signs in with an SSH key. Add yours to the Mac with \`ssh-copy-id ${login}\`.`;
+  }
+  return "Check that the Mac is awake and Remote Login is enabled on it.";
+}
+
 interface StaticHealthCacheEntry {
   hostname: string;
   macosVersion: string;
@@ -36,46 +46,9 @@ export function invalidateHealthCache(): void {
   staticHealthCache.clear();
 }
 
-const SCREEN_LOCK_FN_PY = [
-  "def _screen_locked():",
-  "    try:",
-  "        raw = subprocess.check_output(['ioreg', '-n', 'Root', '-d1', '-a'], timeout=3)",
-  "        d = plistlib.loads(raw)",
-  "        users = d.get('IOConsoleUsers') or []",
-  "        if not users:",
-  "            return 'unknown'",
-  "        target = next((u for u in users if u.get('kCGSSessionOnConsoleKey')), users[0] if len(users) == 1 else None)",
-  "        if target is None:",
-  "            return 'unknown'",
-  "        if 'CGSSessionScreenIsLocked' in target:",
-  "            return 'true' if bool(target['CGSSessionScreenIsLocked']) else 'false'",
-  "        if target.get('kCGSessionLoginDoneKey') is False:",
-  "            return 'unknown'",
-  "        return 'false'",
-  "    except Exception:",
-  "        return 'unknown'",
-].join("\n");
-
-const SCREEN_LOCK_PY = [
-  "import plistlib, subprocess",
-  SCREEN_LOCK_FN_PY,
-  "print(_screen_locked())",
-].join("\n");
-
-const COMBINED_PROBES_PY = [
-  "import plistlib, subprocess",
-  "try:",
-  "    r = subprocess.run(['pbpaste'], timeout=2, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)",
-  "    print('PBOARD_OK=true' if r.returncode == 0 else 'PBOARD_OK=false')",
-  "except Exception:",
-  "    print('PBOARD_OK=false')",
-  SCREEN_LOCK_FN_PY,
-  "print('SCREEN_LOCKED=' + _screen_locked())",
-].join("\n");
-
 export async function inspectScreenLocked(exec: TargetExecutor): Promise<boolean | null> {
   const res = await exec.execShell(
-    `/usr/bin/python3 -c ${shellQuote(SCREEN_LOCK_PY)} 2>/dev/null || echo unknown`,
+    SCREEN_LOCK_STATE,
     { timeoutMs: 6000 },
   );
   const val = res.stdout.trim();
@@ -113,7 +86,8 @@ export async function inspectMacHealth(
     // Use passive netstat check (works non-root on root-owned launchd sockets with zero TCP connect spam); fall back to nc if netstat is absent or fails.
     `if command -v netstat >/dev/null 2>&1 && NS_OUT=$(netstat -an -p tcp 2>/dev/null); then if printf '%s\\n' "$NS_OUT" | awk '$6 == "LISTEN" && $4 ~ /[.:]${rfbPort}$/ {found=1; exit 0} END {exit !found}'; then echo "RFB_LISTEN=true"; else echo "RFB_LISTEN=false"; fi; elif nc -z 127.0.0.1 ${rfbPort} >/dev/null 2>&1; then echo "RFB_LISTEN=true"; else echo "RFB_LISTEN=false"; fi`,
     'PBPID=$(pgrep -x pboard | head -n 1 || true); echo "PBOARD_PID=$PBPID"',
-    `/usr/bin/python3 -c ${shellQuote(COMBINED_PROBES_PY)} 2>/dev/null || { echo "PBOARD_OK=false"; echo "SCREEN_LOCKED=unknown"; }`,
+    `if ${withDeadline(2, "pbpaste >/dev/null")}; then echo "PBOARD_OK=true"; else echo "PBOARD_OK=false"; fi`,
+    `echo "SCREEN_LOCKED=$(${SCREEN_LOCK_STATE})"`,
     'echo "RESTORE_STATE=$(defaults read /Library/Preferences/com.apple.RemoteManagement RestoreMachineState 2>/dev/null || echo unset)"',
     'if systemextensionsctl list 2>/dev/null | grep -q "Karabiner-DriverKit-VirtualHIDDevice.*activated enabled"; then echo "KARABINER_ACTIVE=true"; else echo "KARABINER_ACTIVE=false"; fi',
   );
@@ -131,6 +105,12 @@ export async function inspectMacHealth(
     if (idx > 0) {
       kv.set(line.slice(0, idx), line.slice(idx + 1).trim());
     }
+  }
+
+  if (res.exitCode !== 0 && !kv.has("HOST")) {
+    throw new Error(
+      `Could not reach ${exec.target.host} over SSH (exit ${res.exitCode}): ${res.stderr.trim() || "no stderr"}. ${sshFailureAdvice(exec.target, res.stderr)}`,
+    );
   }
 
   const hostname = useCachedStatic ? cached!.hostname : (kv.get("HOST") || exec.target.host);
@@ -171,7 +151,7 @@ export async function inspectMacHealth(
       "Clipboard daemon (pboard) is unresponsive/hung. Run mac_recover_services to restart pboard without rebooting.",
     );
   }
-  if (restoreMachineState !== "0" && restoreMachineState !== "false") {
+  if (relocksOnDisconnect({ restoreMachineState })) {
     issues.push(
       "com.apple.RemoteManagement RestoreMachineState is not disabled (0); disconnecting Screen Sharing may re-lock the Mac and detach Keychain.",
     );
@@ -195,6 +175,21 @@ export async function inspectMacHealth(
   };
 }
 
+/** By default macOS returns to the locked screen when the last viewer that found it locked leaves. */
+export function relocksOnDisconnect(health: Pick<MacHealthReport, "restoreMachineState">): boolean {
+  return health.restoreMachineState !== "0" && health.restoreMachineState !== "false";
+}
+
+/** Null when the lock state cannot be read. */
+export async function isScreenLocked(exec: TargetExecutor): Promise<boolean | null> {
+  const res = await exec.execShell(
+    `if ${SCREEN_LOCKED_TEST}; then echo LOCKED; else echo UNLOCKED; fi`,
+    { timeoutMs: 5000 },
+  );
+  if (res.stdout.includes("UNLOCKED")) return false;
+  return res.stdout.includes("LOCKED") ? true : null;
+}
+
 export interface ServiceRecoveryResult {
   recovered: string[];
   warnings: string[];
@@ -202,7 +197,7 @@ export interface ServiceRecoveryResult {
 
 /**
  * Heals common macOS remote-control failure modes without rebooting:
- * 1. Hung `pboard` pasteboard daemon
+ * 1. Hung `pboard` pasteboard daemon (the exact failure Theo hit in x.com/theo/status/2134454089320923422)
  * 2. Stuck `screensharingd` / `ScreenSharingAgent`
  * 3. Missing `RestoreMachineState = NO` preference that re-locks screen on disconnect
  * 4. Optional `caffeinate` assertion to prevent headless display/system sleep
@@ -220,39 +215,41 @@ export async function recoverMacServices(
   const warnings: string[] = [];
 
   if (options.restartPboard ?? true) {
+    // Restarting pboard loses whatever the user has copied, so leave a responsive one alone.
+    const probe = withDeadline(2, "pbpaste >/dev/null");
     const r = await exec.execShell(
-      "killall -9 pboard 2>/dev/null || true; sleep 0.6; /usr/bin/python3 -c \"import subprocess, sys; r = subprocess.run(['pbpaste'], timeout=2, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); sys.exit(r.returncode)\" 2>/dev/null && echo PBOARD_VERIFIED_OK || echo PBOARD_STILL_DEGRADED",
-      { timeoutMs: 8000 },
+      `if ${probe}; then echo PBOARD_ALREADY_OK; else killall -9 pboard 2>/dev/null; sleep 0.6; ${probe} && echo PBOARD_VERIFIED_OK || echo PBOARD_STILL_DEGRADED; fi`,
+      { timeoutMs: 10000 },
     );
     if (r.stdout.includes("PBOARD_VERIFIED_OK")) {
       recovered.push("Restarted pboard and verified responsiveness via pbpaste");
-    } else {
+    } else if (!r.stdout.includes("PBOARD_ALREADY_OK")) {
       warnings.push("Restarted pboard, but pbpaste probe did not verify healthy within 2s");
     }
   }
 
   if (options.restartScreenSharing) {
-    const r = await exec.execShell(
-      "sudo -n launchctl kickstart -k system/com.apple.screensharing 2>&1 || killall ScreenSharingAgent 2>&1 || true",
-      { timeoutMs: 10000 },
-    );
+    const r = await runAsAdmin(exec, "launchctl kickstart -k system/com.apple.screensharing", {
+      timeoutMs: 10000,
+    });
     if (r.exitCode === 0) {
-      recovered.push("Restarted com.apple.screensharing / ScreenSharingAgent");
+      recovered.push("Restarted com.apple.screensharing");
     } else {
-      warnings.push(`Screen Sharing restart needed sudo or failed: ${r.stderr.trim()}`);
+      warnings.push(`Could not restart Screen Sharing: ${r.stderr.trim()}`);
     }
   }
 
   if (options.disableRestoreMachineState) {
-    const r = await exec.execShell(
-      "sudo -n defaults write /Library/Preferences/com.apple.RemoteManagement RestoreMachineState -bool NO 2>&1",
+    const r = await runAsAdmin(
+      exec,
+      "defaults write /Library/Preferences/com.apple.RemoteManagement RestoreMachineState -bool NO",
       { timeoutMs: 8000 },
     );
     if (r.exitCode === 0) {
       recovered.push("Set com.apple.RemoteManagement RestoreMachineState = NO");
     } else {
       warnings.push(
-        `Could not write RestoreMachineState (requires passwordless sudo or owner setup): ${r.stderr.trim()}`,
+        `Could not write RestoreMachineState (needs an administrator account): ${r.stderr.trim()}`,
       );
     }
   }

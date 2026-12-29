@@ -1,5 +1,8 @@
 import { isAbsolute } from "node:path";
+import type { ExecResult } from "../transport/ssh.js";
 import { isLocalExecutable, shellQuote, type TargetExecutor } from "../transport/target.js";
+import { getDesktopOrigin } from "./desktop.js";
+import { SECURE_INPUT_PID_COMMAND } from "./session.js";
 
 export interface PromptButton {
   title: string;
@@ -26,10 +29,10 @@ export interface DetectedPrompt {
 }
 
 export interface PromptInspectionResult {
-  source: "t3nokvm-macos-helper" | "quartz-window-list" | "unavailable";
-  available: boolean;
   axTrusted?: boolean;
   screenLocked?: boolean | null;
+  source: "t3nokvm-macos-helper" | "window-list" | "unavailable";
+  available: boolean;
   hasProtectedPrompt: boolean;
   prompts: DetectedPrompt[];
   error?: string;
@@ -173,6 +176,69 @@ export function classifyQuartzWindows(
   return prompts;
 }
 
+/** Lists windows larger than 80x40, including the off-screen ones that host System Settings pages. */
+const LIST_WINDOWS_JXA = `
+ObjC.import("CoreGraphics");
+ObjC.import("AppKit");
+const list = $.CGWindowListCopyWindowInfo($.kCGWindowListOptionAll, $.kCGNullWindowID);
+const windows = ObjC.deepUnwrap(ObjC.castRefToObject(list));
+if (!Array.isArray(windows)) throw new Error("No window list: is a user logged in at the screen?");
+const paths = {};
+const pathOf = (pid) => {
+  if (!(pid in paths)) {
+    const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(pid);
+    paths[pid] = app.isNil() || app.executableURL.isNil() ? "" : ObjC.unwrap(app.executableURL.path);
+  }
+  return paths[pid];
+};
+JSON.stringify(windows.filter((w) => w.kCGWindowBounds.Width > 80 && w.kCGWindowBounds.Height > 40).map((w) => ({
+  number: w.kCGWindowNumber,
+  onScreen: Boolean(w.kCGWindowIsOnscreen),
+  ownerName: String(w.kCGWindowOwnerName || ""),
+  ownerPath: pathOf(w.kCGWindowOwnerPID),
+  windowTitle: String(w.kCGWindowName || ""),
+  pid: w.kCGWindowOwnerPID,
+  layer: w.kCGWindowLayer,
+  alpha: w.kCGWindowAlpha,
+  bounds: { x: w.kCGWindowBounds.X, y: w.kCGWindowBounds.Y, width: w.kCGWindowBounds.Width, height: w.kCGWindowBounds.Height },
+})));
+`;
+
+export interface ListedWindow {
+  number: number;
+  onScreen: boolean;
+  ownerName: string;
+  ownerPath: string;
+  windowTitle: string;
+  pid: number;
+  layer: number;
+  bounds: { x: number; y: number; width: number; height: number };
+}
+
+const SETTINGS_APP_PATH = "/System/Applications/System Settings.app/";
+const SYSTEM_EXTENSIONS_PATH = "/System/Library/ExtensionKit/Extensions/";
+const PRIVACY_PAGE_PATH = `${SYSTEM_EXTENSIONS_PATH}SecurityPrivacyExtension.appex/`;
+
+/**
+ * Returns the window of the Privacy & Security page while System Settings is showing it.
+ *
+ * Measured on macOS 15.7.4 (2026-12-22): each visit to a page creates a window owned by that page's
+ * own process, and windows of earlier pages can linger. The newest page window is the visible one.
+ */
+export function findVisiblePrivacyPage(windows: ListedWindow[]): ListedWindow | null {
+  if (!windows.some((w) => w.onScreen && w.ownerPath.startsWith(SETTINGS_APP_PATH))) return null;
+  const newestFirst = [...windows].sort((a, b) => b.number - a.number);
+  const privacy = newestFirst.find((w) => w.ownerPath.startsWith(PRIVACY_PAGE_PATH));
+  if (!privacy) return null;
+  const newestPage = newestFirst.find(
+    (w) =>
+      w.bounds.width === privacy.bounds.width &&
+      w.ownerPath.includes(".appex/") &&
+      (w.ownerPath.startsWith(SYSTEM_EXTENSIONS_PATH) || w.ownerPath.startsWith(SETTINGS_APP_PATH)),
+  );
+  return newestPage === privacy ? privacy : null;
+}
+
 export async function inspectActivePrompts(
   exec: TargetExecutor,
   opts: { includeButtons?: boolean } = {},
@@ -232,32 +298,11 @@ export async function inspectActivePrompts(
     }
   }
 
-  // 2. Fallback: inspect on-screen + hosted remote auth window list via macOS system python3 + Quartz
-  const py = [
-    "import json, sys",
-    "try:",
-    "    import Quartz",
-    "    def conv(wins):",
-    "        out = []",
-    "        for w in wins:",
-    "            b = w.get('kCGWindowBounds', {}) or {}",
-    "            out.append({'ownerName': str(w.get('kCGWindowOwnerName', '')), 'windowTitle': str(w.get('kCGWindowName', '')), 'pid': int(w.get('kCGWindowOwnerPID', 0)), 'layer': int(w.get('kCGWindowLayer', 0)), 'alpha': float(w.get('kCGWindowAlpha', 1.0)), 'bounds': {'x': float(b.get('X', 0)), 'y': float(b.get('Y', 0)), 'width': float(b.get('Width', 0)), 'height': float(b.get('Height', 0))}})",
-    "        return out",
-    "    onscreen = Quartz.CGWindowListCopyWindowInfo(Quartz.kCGWindowListOptionOnScreenOnly, Quartz.kCGNullWindowID)",
-    "    if onscreen is None:",
-    "        print(json.dumps({'error': 'CGWindowListCopyWindowInfo returned None'}))",
-    "        sys.exit(2)",
-    "    all_wins = Quartz.CGWindowListCopyWindowInfo(Quartz.kCGWindowListOptionAll, Quartz.kCGNullWindowID) or []",
-    "    remote = [w for w in conv(all_wins) if w['ownerName'].startswith('LocalAuthenticationRemoteServic')]",
-    "    print(json.dumps({'onscreen': conv(onscreen), 'remote': remote}))",
-    "except Exception as e:",
-    "    print(json.dumps({'error': str(e)}))",
-    "    sys.exit(2)",
-  ].join("\n");
-
-  const res = await exec.execShell(`/usr/bin/python3 -c ${shellQuote(py)}`, {
-    timeoutMs: 8000,
-  });
+  // 2. Fallback for Macs without the helper: read the window list with built-in `osascript`
+  const res = await exec.execShell(
+    `/usr/bin/osascript -l JavaScript -e ${shellQuote(LIST_WINDOWS_JXA)}`,
+    { timeoutMs: 8000 },
+  );
 
   if (res.exitCode !== 0) {
     return {
@@ -278,51 +323,57 @@ export async function inspectActivePrompts(
       available: false,
       hasProtectedPrompt: false,
       prompts: [],
-      error: `Failed to parse Quartz prompt inspection output: ${err instanceof Error ? err.message : String(err)}`,
+      error: `Failed to parse window list: ${err instanceof Error ? err.message : String(err)}`,
     };
   }
 
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+  if (!Array.isArray(raw)) {
+    const errText =
+      raw && typeof raw === "object" && "error" in raw
+        ? String((raw as { error: unknown }).error)
+        : "Unexpected non-array prompt inspection response";
     return {
       source: "unavailable",
       available: false,
       hasProtectedPrompt: false,
       prompts: [],
-      error: "Unexpected Quartz prompt inspection response",
+      error: errText,
     };
   }
 
-  const obj = raw as { error?: unknown; onscreen?: unknown; remote?: unknown };
-  if ("error" in obj && obj.error !== undefined) {
-    return {
-      source: "unavailable",
-      available: false,
-      hasProtectedPrompt: false,
-      prompts: [],
-      error: String(obj.error),
-    };
+  const windows = raw as ListedWindow[];
+  const privacyPage = findVisiblePrivacyPage(windows);
+  const prompts = classifyQuartzWindows(windows.filter((item) => item.onScreen), windows);
+  if (privacyPage) {
+    const { ownerName, windowTitle, pid, bounds } = privacyPage;
+    prompts.push({ kind: "system-settings-privacy", ownerName, windowTitle, pid, bounds, buttons: [], requiresElevatedBackend: true });
   }
-
-  if (!Array.isArray(obj.onscreen)) {
-    return {
-      source: "unavailable",
-      available: false,
-      hasProtectedPrompt: false,
-      prompts: [],
-      error: "Missing onscreen window array in Quartz prompt inspection response",
-    };
-  }
-
-  const prompts = classifyQuartzWindows(
-    obj.onscreen as QuartzWindowEntry[],
-    Array.isArray(obj.remote) ? (obj.remote as QuartzWindowEntry[]) : [],
-  );
 
   return {
-    source: "quartz-window-list",
+    source: "window-list",
     available: true,
     hasProtectedPrompt: prompts.length > 0,
     prompts,
+  };
+}
+
+/** Like `inspectActivePrompts`, with positions that can be passed to a click or found in a screenshot. */
+export async function inspectPromptPositions(exec: TargetExecutor): Promise<PromptInspectionResult> {
+  const result = await inspectActivePrompts(exec);
+  if (result.prompts.length === 0) return result;
+  const origin = await getDesktopOrigin(exec).catch(() => ({ x: 0, y: 0 }));
+  const shift = <T extends { x: number; y: number }>(rect: T): T => ({
+    ...rect,
+    x: rect.x - origin.x,
+    y: rect.y - origin.y,
+  });
+  return {
+    ...result,
+    prompts: result.prompts.map((p) => ({
+      ...p,
+      bounds: shift(p.bounds),
+      buttons: p.buttons.map(shift),
+    })),
   };
 }
 
@@ -333,13 +384,10 @@ export async function inspectActivePrompts(
  */
 export async function detectProtectedPrompts(
   exec: TargetExecutor,
-  inspector?: (exec: TargetExecutor) => Promise<PromptInspectionResult>,
-  opts: { includeButtons?: boolean } = {},
+  inspector: (exec: TargetExecutor) => Promise<PromptInspectionResult> = inspectActivePrompts,
 ): Promise<ProtectedPromptDetection> {
   try {
-    const inspection = inspector
-      ? await inspector(exec)
-      : await inspectActivePrompts(exec, opts);
+    const inspection = await inspector(exec);
     if (!inspection || inspection.available !== true) {
       return {
         protectedActive: true,
@@ -375,89 +423,123 @@ export async function detectProtectedPrompts(
   }
 }
 
+const PROMPT_REQUESTER_COMMAND = `/usr/bin/log show --last 10m --info --style compact --predicate 'process == "SecurityAgent" AND eventMessage BEGINSWITH "Will use icon for path: "'`;
+
 /**
- * Inspects the currently focused macOS application and Accessibility UI element via
- * `t3nokvm-macos inspect-focus`. Always fails closed (`available: false`) if the helper
- * is missing, exits non-zero, or returns invalid output.
+ * The program that opened the latest administrator prompt, as macOS logged it (measured on macOS
+ * 15.8.3 and 26.7.3, 2026-12-23). Undefined when macOS does not say or the log cannot be read.
+ */
+export async function readPromptRequester(exec: TargetExecutor): Promise<string | undefined> {
+  const res = await exec.execShell(PROMPT_REQUESTER_COMMAND, { timeoutMs: 10_000 }).catch(() => null);
+  return res?.stdout.match(/(?<=Will use icon for path: ).+/g)?.at(-1)?.trim();
+}
+
+const SECURE_INPUT_MARKER = "--- secure-input ---";
+
+/**
+ * Prints the process holding secure keyboard input, one fact per line. macOS turns that on only
+ * while a password field has focus, and reports it without Accessibility permission.
+ */
+const SECURE_INPUT_OWNER_SCRIPT = [
+  `echo; echo "${SECURE_INPUT_MARKER}"`,
+  `pid=$(${SECURE_INPUT_PID_COMMAND})`,
+  'if [ -n "$pid" ] && codesign --verify -R="anchor apple" "$pid" 2>/dev/null; then echo "$pid"; ps -o comm= -p "$pid"; codesign -dv "$pid" 2>&1 | sed -n "s/^Identifier=//p"; lsappinfo info -only pid "$(lsappinfo front)"; fi',
+].join("; ");
+
+const PROTECTED_AUTH_IDENTIFIERS = new Set([
+  "com.apple.SecurityAgent",
+  "com.apple.loginwindow",
+  "com.apple.CoreServicesUIAgent",
+  "com.apple.UserNotificationCenter",
+  "com.apple.LocalAuthenticationUIAgent",
+  "com.apple.CoreAuthUI",
+  "com.apple.AuthenticationServicesAgent",
+]);
+
+/** Recognises a focused password field of a frontmost, Apple-signed macOS authentication process. */
+function parseSecureInputOwner(output: string): FocusInspectionResult | null {
+  const [pidLine, path, identifier, front] = output.trim().split(/\r?\n/).map((line) => line.trim());
+  const pid = Number(pidLine);
+  if (!pid || !path || !identifier || front !== `"pid"=${pid}`) return null;
+  if (!path.startsWith("/System/Library/") || !PROTECTED_AUTH_IDENTIFIERS.has(identifier)) return null;
+  return {
+    available: true,
+    frontmostApp: path.slice(path.lastIndexOf("/") + 1),
+    frontmostPid: pid,
+    focusedRole: "secure-keyboard-input",
+    isSecureTextField: true,
+    ownedByProtectedAuth: true,
+    verifiedCodeSignature: true,
+    signingIdentifier: identifier,
+  };
+}
+
+/**
+ * Inspects the focused application and UI element via `t3nokvm-macos inspect-focus`. When that is
+ * unavailable, as over SSH without Accessibility permission, a focused password field of a macOS
+ * authentication prompt is still recognised by its secure keyboard input. Anything else fails
+ * closed (`available: false`).
  */
 export async function inspectFocus(exec: TargetExecutor): Promise<FocusInspectionResult> {
   const helperPath = exec.target.macosHelperPath ?? "/usr/local/bin/t3nokvm-macos";
+  const helper = shellQuote(helperPath);
   try {
-    let exitCode = 127;
-    let stdout = "";
-    let stderr = "";
-    if (exec.target.mode === "local" && isAbsolute(helperPath)) {
-      if (isLocalExecutable(helperPath)) {
-        const res = await exec.execBinary(helperPath, ["inspect-focus"], { timeoutMs: 8000 });
-        exitCode = res.exitCode;
-        stdout = res.stdout;
-        stderr = res.stderr;
-      }
-    } else {
-      const res = await exec.execShell(
-        `if [ -x ${shellQuote(helperPath)} ]; then ${shellQuote(helperPath)} inspect-focus; else exit 127; fi`,
-        { timeoutMs: 8000 },
-      );
-      exitCode = res.exitCode;
-      stdout = res.stdout;
-      stderr = res.stderr;
-    }
-
-    if (exitCode === 127) {
-      return {
-        available: false,
-        frontmostApp: "",
-        frontmostPid: 0,
-        focusedRole: "",
-        isSecureTextField: false,
-        ownedByProtectedAuth: false,
-        error: `Native helper "${helperPath}" is not installed or not executable.`,
-      };
-    }
-    if (exitCode !== 0 || !stdout.trim().startsWith("{")) {
-      return {
-        available: false,
-        frontmostApp: "",
-        frontmostPid: 0,
-        focusedRole: "",
-        isSecureTextField: false,
-        ownedByProtectedAuth: false,
-        error: (stdout + " " + stderr).trim() || `inspect-focus exited ${exitCode}`,
-      };
-    }
-
-    const parsed = JSON.parse(stdout.trim()) as Partial<FocusInspectionResult>;
-    const verifiedCodeSignature =
-      typeof parsed.verifiedCodeSignature === "boolean"
-        ? parsed.verifiedCodeSignature
-        : undefined;
-    const signingIdentifier =
-      typeof parsed.signingIdentifier === "string"
-        ? parsed.signingIdentifier
-        : parsed.signingIdentifier === null
-          ? null
-          : undefined;
-    return {
-      available: parsed.available === true,
-      frontmostApp: typeof parsed.frontmostApp === "string" ? parsed.frontmostApp : "",
-      frontmostPid: typeof parsed.frontmostPid === "number" ? parsed.frontmostPid : 0,
-      focusedRole: typeof parsed.focusedRole === "string" ? parsed.focusedRole : "",
-      isSecureTextField: parsed.isSecureTextField === true,
-      ownedByProtectedAuth:
-        parsed.ownedByProtectedAuth === true && verifiedCodeSignature !== false,
-      verifiedCodeSignature,
-      signingIdentifier,
-      error: typeof parsed.error === "string" ? parsed.error : undefined,
-    };
+    const res = await exec.execShell(
+      `if [ -x ${helper} ]; then ${helper} inspect-focus; s=$?; else s=127; fi; ${SECURE_INPUT_OWNER_SCRIPT}; exit $s`,
+      { timeoutMs: 8000 },
+    );
+    const [helperOutput = "", secureInputOutput = ""] = res.stdout.split(SECURE_INPUT_MARKER);
+    const fromHelper = parseHelperFocus({ ...res, stdout: helperOutput }, helperPath);
+    if (fromHelper.available) return fromHelper;
+    return parseSecureInputOwner(secureInputOutput) ?? fromHelper;
   } catch (err) {
-    return {
-      available: false,
-      frontmostApp: "",
-      frontmostPid: 0,
-      focusedRole: "",
-      isSecureTextField: false,
-      ownedByProtectedAuth: false,
-      error: err instanceof Error ? err.message : String(err),
-    };
+    return unavailableFocus(err instanceof Error ? err.message : String(err));
   }
+}
+
+function unavailableFocus(error: string): FocusInspectionResult {
+  return {
+    available: false,
+    frontmostApp: "",
+    frontmostPid: 0,
+    focusedRole: "",
+    isSecureTextField: false,
+    ownedByProtectedAuth: false,
+    error,
+  };
+}
+
+function parseHelperFocus(res: ExecResult, helperPath: string): FocusInspectionResult {
+  if (res.exitCode === 127) {
+    return unavailableFocus(`Native helper "${helperPath}" is not installed or not executable.`);
+  }
+  if (res.exitCode !== 0 || !res.stdout.trim().startsWith("{")) {
+    return unavailableFocus(
+      (res.stdout + " " + res.stderr).trim() || `inspect-focus exited ${res.exitCode}`,
+    );
+  }
+
+  const parsed = JSON.parse(res.stdout.trim()) as Partial<FocusInspectionResult>;
+  const verifiedCodeSignature =
+    typeof parsed.verifiedCodeSignature === "boolean"
+      ? parsed.verifiedCodeSignature
+      : undefined;
+  const signingIdentifier =
+    typeof parsed.signingIdentifier === "string"
+      ? parsed.signingIdentifier
+      : parsed.signingIdentifier === null
+        ? null
+        : undefined;
+  return {
+    available: parsed.available === true,
+    frontmostApp: typeof parsed.frontmostApp === "string" ? parsed.frontmostApp : "",
+    frontmostPid: typeof parsed.frontmostPid === "number" ? parsed.frontmostPid : 0,
+    focusedRole: typeof parsed.focusedRole === "string" ? parsed.focusedRole : "",
+    isSecureTextField: parsed.isSecureTextField === true,
+    ownedByProtectedAuth:
+      parsed.ownedByProtectedAuth === true && verifiedCodeSignature !== false,
+    verifiedCodeSignature,
+    signingIdentifier,
+    error: typeof parsed.error === "string" ? parsed.error : undefined,
+  };
 }

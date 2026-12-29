@@ -9,7 +9,7 @@ import {
   encodeRgb24ToPngAsync,
   encodeRgbaToPng,
   encodeRgbaToPngAsync,
-} from "../src/rfb/png.js";
+} from "../src/rfb/compact-png.js";
 
 function decodePngScanlines(png: Buffer): {
   width: number;

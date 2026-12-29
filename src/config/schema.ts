@@ -1,11 +1,9 @@
 import { z } from "zod";
 
-export const PolicyModeSchema = z.enum([
-  "observe",
-  "standard",
-  "owner-approved",
-  "autonomous-lab",
-]);
+/** `autonomous-lab` is the name `full-access` had before 2026-12-23; existing configs keep working. */
+export const PolicyModeSchema = z
+  .enum(["observe", "standard", "owner-approved", "full-access", "autonomous-lab"])
+  .transform((mode) => (mode === "autonomous-lab" ? "full-access" : mode));
 
 export type PolicyMode = z.infer<typeof PolicyModeSchema>;
 
@@ -86,8 +84,18 @@ export const PowerPlugConfigSchema = z.object({
 
 export type PowerPlugConfig = z.infer<typeof PowerPlugConfigSchema>;
 
+export const AppLoginNameSchema = z.string().regex(/^[a-zA-Z0-9._-]{1,64}$/);
+
+/** A saved password that is only typed into the app matching a code-signing requirement. */
+export const AppLoginSchema = z.object({
+  requirement: z.string().min(1).refine((v) => !/[\0\r\n]/.test(v)),
+  passwordRef: SecretRefSchema,
+});
+
 export const TargetConfigSchema = z.object({
   id: z.string().min(1).regex(/^[a-zA-Z0-9._-]+$/),
+  /** Overrides the config-wide `policyMode` for this Mac. */
+  policyMode: PolicyModeSchema.optional(),
   mode: z.enum(["local", "ssh"]).default("local"),
   host: SafeHostSchema.default("127.0.0.1"),
   sshUser: SafeSshUserSchema.optional(),
@@ -105,6 +113,7 @@ export const TargetConfigSchema = z.object({
   rfbUsername: z.string().optional(),
   rfbPasswordRef: SecretRefSchema.optional(),
   loginPasswordRef: SecretRefSchema.optional(),
+  appLogins: z.record(AppLoginNameSchema, AppLoginSchema).default({}),
   keychainPath: SafePathSchema.default("~/Library/Keychains/login.keychain-db"),
   preferredBackend: BackendTypeSchema.default("auto"),
   macosHelperPath: SafePathSchema.optional(),
@@ -151,6 +160,7 @@ export const T3NoKVMConfigSchema = z.object({
       rfbTunnelOverSsh: false,
       rfbAllowInsecureAuth: false,
       rfbAllowPlaintextLan: false,
+      appLogins: {},
       keychainPath: "~/Library/Keychains/login.keychain-db",
       preferredBackend: "auto",
     },

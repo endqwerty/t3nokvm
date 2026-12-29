@@ -38,7 +38,7 @@ describe("loadConfig caching and invalidation", () => {
     }).toThrow();
 
     saveConfig(T3NoKVMConfigSchema.parse({ policyMode: "autonomous-lab" }));
-    expect(loadConfig().policyMode).toBe("autonomous-lab");
+    expect(loadConfig().policyMode).toBe("full-access");
 
     // Deleting cached config file falls back cleanly to schema defaults (ENOENT)
     unlinkSync(getConfigPath());
@@ -58,6 +58,6 @@ describe("loadConfig caching and invalidation", () => {
     expect(loadConfig().policyMode).toBe("observe");
 
     process.env["T3NOKVM_CONFIG_DIR"] = dirA;
-    expect(loadConfig().policyMode).toBe("autonomous-lab");
+    expect(loadConfig().policyMode).toBe("full-access");
   });
 });

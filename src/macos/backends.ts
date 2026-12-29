@@ -1,28 +1,25 @@
-import { isAbsolute } from "node:path";
+import { downscaleRgbaToRgb24, encodeRgb24ToPngAsync } from "../rfb/compact-png.js";
 import type { BackendType, TargetConfig } from "../config/schema.js";
+import { DEFAULT_DRAG_MS, MAX_DRAG_MS, MAX_SCROLL_DELTA, type RfbClient } from "../rfb/client.js";
 import {
-  RFB_TYPE_DELAY_MS_NORMAL,
-  RFB_TYPE_DELAY_MS_PROTECTED,
-} from "../rfb/client.js";
-import {
-  downscaleRgbaToRgb24,
-  encodeRgb24ToPngAsync,
-  encodeRgbaToPngAsync,
-} from "../rfb/png.js";
+  composeLogicalDesktop,
+  logicalDesktopSize,
+  toFramebufferPoint,
+  type Rect,
+  type RemoteDisplay,
+} from "../rfb/displays.js";
+import { encodeRgbaToPngAsync } from "../rfb/png.js";
 import { resolveSecret } from "../security/secrets.js";
+import { isLocalExecutable, isLocalSocket, targetConnectionFingerprint, shellQuote, type TargetExecutor } from "../transport/target.js";
+import { getDesktopOrigin } from "./desktop.js";
 import {
-  isLocalExecutable,
-  isLocalSocket,
-  shellQuote,
-  targetConnectionFingerprint,
-  type TargetExecutor,
-} from "../transport/target.js";
-import { inspectScreenLocked, type MacHealthReport } from "./health.js";
-import {
-  inspectActivePrompts,
-  inspectFocus,
-  type FocusInspectionResult,
-} from "./prompts.js";
+  inspectMacHealth,
+  isScreenLocked,
+  relocksOnDisconnect,
+  type MacHealthReport,
+} from "./health.js";
+import { LAYOUT_DEPENDENT_KEYS, withAsciiLayout } from "./input-source.js";
+import { inspectFocus, readPromptRequester, type FocusInspectionResult } from "./prompts.js";
 
 const KARABINER_SOCK =
   "/Library/Application Support/org.pqrs/tmp/rootonly/karabiner_virtual_hid_device_service.sock";
@@ -67,26 +64,6 @@ export interface CaptureGeometry {
   logicalHeight?: number;
 }
 
-export interface CaptureResult {
-  backendUsed: "rfb" | "screencapturekit";
-  width: number;
-  height: number;
-  framebufferWidth?: number;
-  framebufferHeight?: number;
-  logicalWidth?: number;
-  logicalHeight?: number;
-  scaleFactor?: number;
-  imageScaleToLogical?: number;
-  imageScaleToFramebuffer?: number;
-  pngBase64: string;
-  byteLength: number;
-  desktopName?: string;
-}
-
-const logicalSizeCache = new Map<
-  string,
-  { value: { width: number; height: number } | null; expiresAt: number }
->();
 const lastCaptureGeometry = new Map<string, CaptureGeometry>();
 
 export function invalidateLogicalSizeCache(targetId?: string): void {
@@ -175,109 +152,135 @@ export function mapToLogicalCoords(
   };
 }
 
+export interface CaptureResult {
+  backendUsed: "rfb" | "screencapturekit";
+  /** Dimensions of the returned PNG. */
+  width: number;
+  height: number;
+  /** Coordinate space of the returned PNG's pixels ("logical" matches mac_click's default). */
+  imageCoordinateSpace: CoordinateSpace;
+  framebufferWidth?: number;
+  framebufferHeight?: number;
+  logicalWidth?: number;
+  logicalHeight?: number;
+  /** Framebuffer pixels per point on the main screen. */
+  scaleFactor?: number;
+  /** Every screen's position in points, when there is more than one. */
+  displays?: Array<Rect & { scaleFactor: number }>;
+  pngBase64: string;
+  byteLength: number;
+  desktopName?: string;
+}
+
+/** A 5K Retina PNG as base64 JSON can exceed the 4 MiB default command output cap. */
+export const SCK_SCREENSHOT_MAX_OUTPUT_BYTES = 32 * 1024 * 1024;
+
+const logicalSizeCache = new Map<string, { width: number; height: number; expiresAt: number }>();
+
+const MAIN_DISPLAY_SIZE_JXA = `
+ObjC.import("CoreGraphics");
+const bounds = $.CGDisplayBounds($.CGMainDisplayID());
+bounds.size.width + " " + bounds.size.height;
+`;
+
 export async function getLogicalDisplaySize(
   exec: TargetExecutor,
 ): Promise<{ width: number; height: number } | null> {
   const cached = logicalSizeCache.get(exec.target.id);
   if (cached && cached.expiresAt > Date.now()) {
-    return cached.value;
+    return { width: cached.width, height: cached.height };
   }
-
-  const helperPath = exec.target.macosHelperPath ?? "/usr/local/bin/t3nokvm-macos";
-  let helperOut = "";
-  let helperExit = 127;
-  if (exec.target.mode === "local" && isAbsolute(helperPath)) {
-    if (isLocalExecutable(helperPath)) {
-      try {
-        const helperRes = await exec.execBinary(helperPath, ["display-size"], { timeoutMs: 4000 });
-        helperOut = helperRes.stdout;
-        helperExit = helperRes.exitCode;
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException).code;
-        if (code !== "ENOENT" && code !== "EACCES") {
-          throw err;
-        }
-      }
-    }
-  } else {
-    const helperRes = await exec.execShell(
-      `if [ -x ${shellQuote(helperPath)} ]; then ${shellQuote(helperPath)} display-size 2>/dev/null || true; fi`,
-      { timeoutMs: 4000 },
-    );
-    helperOut = helperRes.stdout;
-    helperExit = helperRes.exitCode;
-  }
-  if (helperExit === 0 && helperOut.trim().startsWith("{")) {
-    try {
-      const parsed = JSON.parse(helperOut.trim()) as { width?: number; height?: number };
-      if (parsed.width && parsed.width > 0 && parsed.height && parsed.height > 0) {
-        const value = { width: parsed.width, height: parsed.height };
-        logicalSizeCache.set(exec.target.id, { value, expiresAt: Date.now() + 60_000 });
-        return value;
-      }
-    } catch {}
-  }
-
   const res = await exec.execShell(
-    `swift -e 'import CoreGraphics; let s = CGDisplayBounds(CGMainDisplayID()).size; print(Int(s.width.rounded()), Int(s.height.rounded()))' 2>/dev/null || true`,
+    `/usr/bin/osascript -l JavaScript -e ${shellQuote(MAIN_DISPLAY_SIZE_JXA)}`,
     { timeoutMs: 6000 },
   );
   const parts = res.stdout.trim().split(/\s+/).map(Number);
   if (parts.length === 2 && parts[0]! > 0 && parts[1]! > 0) {
-    const value = { width: parts[0]!, height: parts[1]! };
-    logicalSizeCache.set(exec.target.id, { value, expiresAt: Date.now() + 60_000 });
-    return value;
+    const val = { width: parts[0]!, height: parts[1]!, expiresAt: Date.now() + 60_000 };
+    logicalSizeCache.set(exec.target.id, val);
+    return { width: val.width, height: val.height };
   }
-  logicalSizeCache.set(exec.target.id, { value: null, expiresAt: Date.now() + 15_000 });
   return null;
+}
+
+/** The Mac's screens. Servers that do not describe them are treated as having one. */
+async function displaysOrMain(
+  exec: TargetExecutor,
+  displays: RemoteDisplay[],
+  framebuffer: { width: number; height: number },
+): Promise<RemoteDisplay[]> {
+  if (displays.length > 0) return displays;
+  const logical = await getLogicalDisplaySize(exec).catch(() => null);
+  if (!logical) return [];
+  return [
+    {
+      logical: { x: 0, y: 0, ...logical },
+      framebuffer: { x: 0, y: 0, width: framebuffer.width, height: framebuffer.height },
+    },
+  ];
 }
 
 async function resolveRfbCoords(
   exec: TargetExecutor,
-  rfbWidth: number,
-  rfbHeight: number,
+  client: RfbClient,
   x: number,
   y: number,
   coordinateSpace: CoordinateSpace,
 ): Promise<{ x: number; y: number }> {
-  const logical = coordinateSpace === "logical" ? await getLogicalDisplaySize(exec) : null;
-  return mapToRfbCoords(
-    x,
-    y,
-    coordinateSpace,
-    rfbWidth,
-    rfbHeight,
-    logical,
-    lastCaptureGeometry.get(exec.target.id),
-  );
+  if (coordinateSpace === "framebuffer") return { x, y };
+  if (coordinateSpace === "image") {
+    const geometry = lastCaptureGeometry.get(exec.target.id);
+    if (!geometry?.logicalWidth || !geometry.logicalHeight) {
+      return mapToRfbCoords(x, y, "image", client.width, client.height, null, geometry);
+    }
+    ({ x, y } = mapToLogicalCoords(x, y, "image", null, geometry));
+  }
+  const displays = await displaysOrMain(exec, await client.currentDisplays(), client);
+  return displays.length > 0 ? toFramebufferPoint(displays, x, y) : { x, y };
 }
 
-async function resolveNonRfbCoords(
+/** The brightness (0 to 255) of the screen at each of the given desktop points. */
+export async function readBrightness(
+  exec: TargetExecutor,
+  points: { x: number; y: number }[],
+): Promise<number[]> {
+  return exec.withRfb(async (client) => {
+    const frame = await client.captureRawFrame();
+    const displays = await displaysOrMain(exec, frame.displays, frame);
+    return points.map((point) => {
+      const { x, y } = displays.length > 0 ? toFramebufferPoint(displays, point.x, point.y) : point;
+      const at = (Math.round(y) * frame.width + Math.round(x)) * 4;
+      return (frame.rgba[at]! + frame.rgba[at + 1]! + frame.rgba[at + 2]!) / 3;
+    });
+  });
+}
+
+/** Rounded global macOS coordinates for the helpers, which measure from the main screen's corner. */
+async function toQuartzPoint(
   exec: TargetExecutor,
   x: number,
   y: number,
-  coordinateSpace: CoordinateSpace,
+  space: CoordinateSpace,
 ): Promise<{ x: number; y: number }> {
-  if (coordinateSpace === "logical") {
-    return { x, y };
-  }
-  const logical = await getLogicalDisplaySize(exec);
-  return mapToLogicalCoords(
-    x,
-    y,
-    coordinateSpace,
-    logical,
-    lastCaptureGeometry.get(exec.target.id),
-  );
+  const geometry = lastCaptureGeometry.get(exec.target.id);
+  const logical = geometry?.logicalWidth && geometry.logicalHeight
+    ? { width: geometry.logicalWidth, height: geometry.logicalHeight } : null;
+  ({ x, y } = mapToLogicalCoords(x, y, space, logical, geometry));
+  const origin = await getDesktopOrigin(exec);
+  return { x: Math.round(x + origin.x), y: Math.round(y + origin.y) };
 }
 
 export interface InputResult {
   backendUsed: "rfb" | "driverkit" | "cgevent";
   action: string;
   details: string;
+  warning?: string;
+  /** The program whose administrator prompt received the password, when macOS names it. */
+  requestedBy?: string;
 }
 
 const MAX_TEXT_LENGTH = 4096;
+const UNLOCK_TIMEOUT_MS = 5000;
 
 function assertFiniteCoordinate(value: number, name: string): void {
   if (typeof value !== "number" || !Number.isFinite(value)) {
@@ -293,8 +296,10 @@ function validateClickCount(clickCount: number): number {
 }
 
 function validateDeltaY(deltaY: number): number {
-  if (typeof deltaY !== "number" || !Number.isFinite(deltaY) || deltaY < -50 || deltaY > 50) {
-    throw new Error(`Invalid deltaY: must be a finite number between -50 and 50.`);
+  if (typeof deltaY !== "number" || !Number.isFinite(deltaY) || Math.abs(deltaY) > MAX_SCROLL_DELTA) {
+    throw new Error(
+      `Invalid deltaY: must be a finite number between -${MAX_SCROLL_DELTA} and ${MAX_SCROLL_DELTA}.`,
+    );
   }
   return deltaY;
 }
@@ -348,17 +353,15 @@ export async function resolveEffectiveBackend(
 export async function captureScreenshot(
   exec: TargetExecutor,
   preferScreenCaptureKit = false,
-  opts: { maxWidth?: number } = {},
+  downscaleToLogical = false,
+  maxWidth = 0,
 ): Promise<CaptureResult> {
   if (preferScreenCaptureKit) {
+    const logical = await getLogicalDisplaySize(exec).catch(() => null);
     const helperPath = exec.target.macosHelperPath ?? "/usr/local/bin/t3nokvm-macos";
-    const maxWidthArg =
-      opts.maxWidth && Number.isInteger(opts.maxWidth) && opts.maxWidth > 0
-        ? ` --max-width ${opts.maxWidth}`
-        : "";
     const res = await exec.execShell(
-      `if [ -x ${shellQuote(helperPath)} ]; then ${shellQuote(helperPath)} screenshot --base64${maxWidthArg}; fi`,
-      { timeoutMs: 12000 },
+      `if [ -x ${shellQuote(helperPath)} ]; then ${shellQuote(helperPath)} screenshot --base64; fi`,
+      { timeoutMs: 12000, maxOutputBytes: SCK_SCREENSHOT_MAX_OUTPUT_BYTES },
     );
     if (res.exitCode === 0 && res.stdout.trim().startsWith("{")) {
       const parsed = JSON.parse(res.stdout) as {
@@ -366,83 +369,72 @@ export async function captureScreenshot(
         height: number;
         pngBase64: string;
       };
-      const logical = await getLogicalDisplaySize(exec).catch(() => null);
       const buf = Buffer.from(parsed.pngBase64, "base64");
       recordCaptureGeometry(exec.target.id, {
-        imageWidth: parsed.width,
-        imageHeight: parsed.height,
-        logicalWidth: logical?.width ?? parsed.width,
-        logicalHeight: logical?.height ?? parsed.height,
+        imageWidth: parsed.width, imageHeight: parsed.height, logicalWidth: logical?.width, logicalHeight: logical?.height,
       });
       return {
         backendUsed: "screencapturekit",
         width: parsed.width,
         height: parsed.height,
-        logicalWidth: logical?.width ?? parsed.width,
-        logicalHeight: logical?.height ?? parsed.height,
-        imageScaleToLogical:
-          logical && parsed.width > 0
-            ? Number((logical.width / parsed.width).toFixed(4))
-            : 1,
+        imageCoordinateSpace: "framebuffer",
+        framebufferWidth: parsed.width,
+        framebufferHeight: parsed.height,
+        logicalWidth: logical?.width,
+        logicalHeight: logical?.height,
+        scaleFactor: logical ? roundScale(parsed.width / logical.width) : undefined,
         pngBase64: parsed.pngBase64,
         byteLength: buf.length,
       };
     }
   }
 
-  const logical = await getLogicalDisplaySize(exec).catch(() => null);
   return exec.withRfb(async (client) => {
-    const raw = await client.captureRawFrame(15000, { borrow: true });
-    const maxWidth = opts.maxWidth ?? 0;
-    let outWidth = raw.width;
-    let outHeight = raw.height;
-    let pngBuf: Buffer;
-
-    if (maxWidth > 0 && raw.width > maxWidth) {
-      outWidth = maxWidth;
-      outHeight = Math.max(1, Math.round((raw.height * maxWidth) / raw.width));
-      const rgb = downscaleRgbaToRgb24(raw.rgba, raw.width, raw.height, outWidth, outHeight);
-      pngBuf = await encodeRgb24ToPngAsync(rgb, outWidth, outHeight, { level: 2, filter: "sub" });
-    } else {
-      pngBuf = await encodeRgbaToPngAsync(raw.rgba, raw.width, raw.height, {
-        opaque: true,
-        level: 2,
-        filter: "sub",
-      });
-    }
-
+    const frame = await client.captureRawFrame(15000);
+    const displays = await displaysOrMain(exec, frame.displays, frame);
+    const shrink =
+      downscaleToLogical &&
+      displays.length > 0 &&
+      displays.every(
+        ({ logical, framebuffer }) =>
+          logical.width <= framebuffer.width && logical.height <= framebuffer.height,
+      );
+    const image = shrink ? composeLogicalDesktop(frame.rgba, frame.width, displays) : frame;
+    const compact = maxWidth > 0 && maxWidth < image.width;
+    const width = compact ? maxWidth : image.width;
+    const height = compact ? Math.max(1, Math.round(image.height * width / image.width)) : image.height;
+    const png = compact
+      ? await encodeRgb24ToPngAsync(downscaleRgbaToRgb24(image.rgba, image.width, image.height, width, height), width, height)
+      : await encodeRgbaToPngAsync(image.rgba, width, height, { opaque: true });
+    const logical = displays.length > 0 ? logicalDesktopSize(displays) : undefined;
     recordCaptureGeometry(exec.target.id, {
-      imageWidth: outWidth,
-      imageHeight: outHeight,
-      framebufferWidth: raw.width,
-      framebufferHeight: raw.height,
-      logicalWidth: logical?.width,
-      logicalHeight: logical?.height,
+      imageWidth: width, imageHeight: height, framebufferWidth: frame.width, framebufferHeight: frame.height,
+      logicalWidth: logical?.width, logicalHeight: logical?.height,
     });
-
+    const screens = displays.map((d) => ({
+      ...d.logical,
+      scaleFactor: roundScale(d.framebuffer.width / d.logical.width),
+    }));
     return {
       backendUsed: "rfb",
-      width: outWidth,
-      height: outHeight,
-      framebufferWidth: raw.width,
-      framebufferHeight: raw.height,
+      width,
+      height,
+      imageCoordinateSpace: compact ? "image" : shrink ? "logical" : "framebuffer",
+      framebufferWidth: frame.width,
+      framebufferHeight: frame.height,
       logicalWidth: logical?.width,
       logicalHeight: logical?.height,
-      scaleFactor:
-        logical && logical.width > 0
-          ? Number((raw.width / logical.width).toFixed(4))
-          : undefined,
-      imageScaleToLogical:
-        logical && outWidth > 0
-          ? Number((logical.width / outWidth).toFixed(4))
-          : undefined,
-      imageScaleToFramebuffer:
-        outWidth > 0 ? Number((raw.width / outWidth).toFixed(4)) : undefined,
-      pngBase64: pngBuf.toString("base64"),
-      byteLength: pngBuf.length,
-      desktopName: raw.desktopName,
+      scaleFactor: screens[0]?.scaleFactor,
+      displays: screens.length > 1 ? screens : undefined,
+      pngBase64: png.toString("base64"),
+      byteLength: png.length,
+      desktopName: frame.desktopName,
     };
   });
+}
+
+function roundScale(scale: number): number {
+  return Number(scale.toFixed(2));
 }
 
 export async function performClick(
@@ -472,14 +464,7 @@ export async function performClick(
     let targetX = opts.x;
     let targetY = opts.y;
     await exec.withRfb(async (client) => {
-      const mapped = await resolveRfbCoords(
-        exec,
-        client.width,
-        client.height,
-        opts.x,
-        opts.y,
-        coordSpace,
-      );
+      const mapped = await resolveRfbCoords(exec, client, opts.x, opts.y, coordSpace);
       targetX = mapped.x;
       targetY = mapped.y;
       await client.click(targetX, targetY, button, clickCount);
@@ -491,24 +476,10 @@ export async function performClick(
     };
   }
 
-  const mapped = await resolveNonRfbCoords(exec, opts.x, opts.y, coordSpace);
   if (backend === "driverkit") {
     const vhidPath = exec.target.vhidHelperPath ?? "/usr/local/bin/t3nokvm-vhid";
-    const res = await execDriverKit(
-      exec,
-      [
-        "-n",
-        vhidPath,
-        "click",
-        "--x",
-        String(Math.round(mapped.x)),
-        "--y",
-        String(Math.round(mapped.y)),
-        "--button",
-        button,
-        "--count",
-        String(clickCount),
-      ],
+    const point = await toQuartzPoint(exec, opts.x, opts.y, coordSpace);
+    const res = await execDriverKit(exec, ["-n", vhidPath, "click", "--x", String(point.x), "--y", String(point.y), "--button", button, "--count", String(clickCount)],
       { timeoutMs: 10000 },
     );
     if (res.exitCode !== 0) {
@@ -517,24 +488,14 @@ export async function performClick(
     return {
       backendUsed: "driverkit",
       action: "click",
-      details: `DriverKit VirtualHID ${button} click (x${clickCount}) at logical (${mapped.x}, ${mapped.y}) [input ${coordSpace} (${opts.x}, ${opts.y})]`,
+      details: `DriverKit VirtualHID ${button} click (x${clickCount}) at (${opts.x}, ${opts.y})`,
     };
   }
 
   const helperPath = exec.target.macosHelperPath ?? "/usr/local/bin/t3nokvm-macos";
-  const res = await exec.execBinary(
-    helperPath,
-    [
-      "click",
-      "--x",
-      String(Math.round(mapped.x)),
-      "--y",
-      String(Math.round(mapped.y)),
-      "--button",
-      button,
-      "--count",
-      String(clickCount),
-    ],
+  const point = await toQuartzPoint(exec, opts.x, opts.y, coordSpace);
+  const res = await exec.execShell(
+    `${shellQuote(helperPath)} click --x ${point.x} --y ${point.y} --button ${button} --count ${clickCount}`,
     { timeoutMs: 10000 },
   );
   if (res.exitCode !== 0) {
@@ -543,7 +504,40 @@ export async function performClick(
   return {
     backendUsed: "cgevent",
     action: "click",
-    details: `CGEvent ${button} click (x${clickCount}) at logical (${mapped.x}, ${mapped.y}) [input ${coordSpace} (${opts.x}, ${opts.y})]`,
+    details: `CGEvent ${button} click (x${clickCount}) at (${opts.x}, ${opts.y})`,
+  };
+}
+
+/** Always uses Screen Sharing: the DriverKit and CGEvent helpers have no drag command. */
+export async function performDrag(
+  exec: TargetExecutor,
+  opts: {
+    fromX: number;
+    fromY: number;
+    toX: number;
+    toY: number;
+    durationMs?: number;
+    coordinateSpace?: CoordinateSpace;
+  },
+): Promise<InputResult> {
+  assertFiniteCoordinate(opts.fromX, "fromX");
+  assertFiniteCoordinate(opts.fromY, "fromY");
+  assertFiniteCoordinate(opts.toX, "toX");
+  assertFiniteCoordinate(opts.toY, "toY");
+  const durationMs = opts.durationMs ?? DEFAULT_DRAG_MS;
+  if (!Number.isFinite(durationMs) || durationMs < 0 || durationMs > MAX_DRAG_MS) {
+    throw new Error(`Invalid durationMs: must be between 0 and ${MAX_DRAG_MS}.`);
+  }
+  const coordSpace = opts.coordinateSpace ?? "logical";
+  await exec.withRfb(async (client) => {
+    const map = (x: number, y: number) =>
+      resolveRfbCoords(exec, client, x, y, coordSpace);
+    await client.drag(await map(opts.fromX, opts.fromY), await map(opts.toX, opts.toY), durationMs);
+  });
+  return {
+    backendUsed: "rfb",
+    action: "drag",
+    details: `RFB drag from (${opts.fromX}, ${opts.fromY}) to (${opts.toX}, ${opts.toY}) [input ${coordSpace}]`,
   };
 }
 
@@ -569,14 +563,7 @@ export async function performMove(
     let targetX = opts.x;
     let targetY = opts.y;
     await exec.withRfb(async (client) => {
-      const mapped = await resolveRfbCoords(
-        exec,
-        client.width,
-        client.height,
-        opts.x,
-        opts.y,
-        coordSpace,
-      );
+      const mapped = await resolveRfbCoords(exec, client, opts.x, opts.y, coordSpace);
       targetX = mapped.x;
       targetY = mapped.y;
       await client.move(targetX, targetY);
@@ -584,15 +571,13 @@ export async function performMove(
     return {
       backendUsed: "rfb",
       action: "move",
-      details: `RFB move to framebuffer (${targetX}, ${targetY}) [input ${coordSpace} (${opts.x}, ${opts.y})]`,
+      details: `RFB move to framebuffer (${targetX}, ${targetY})`,
     };
   }
-  const mapped = await resolveNonRfbCoords(exec, opts.x, opts.y, coordSpace);
   if (backend === "driverkit") {
     const vhidPath = exec.target.vhidHelperPath ?? "/usr/local/bin/t3nokvm-vhid";
-    const res = await execDriverKit(
-      exec,
-      ["-n", vhidPath, "move", "--x", String(Math.round(mapped.x)), "--y", String(Math.round(mapped.y))],
+    const point = await toQuartzPoint(exec, opts.x, opts.y, coordSpace);
+    const res = await execDriverKit(exec, ["-n", vhidPath, "move", "--x", String(point.x), "--y", String(point.y)],
       { timeoutMs: 10000 },
     );
     if (res.exitCode !== 0) {
@@ -601,13 +586,13 @@ export async function performMove(
     return {
       backendUsed: "driverkit",
       action: "move",
-      details: `DriverKit VirtualHID move to logical (${mapped.x}, ${mapped.y}) [input ${coordSpace} (${opts.x}, ${opts.y})]`,
+      details: `DriverKit VirtualHID move to (${opts.x}, ${opts.y})`,
     };
   }
   const helperPath = exec.target.macosHelperPath ?? "/usr/local/bin/t3nokvm-macos";
-  const res = await exec.execBinary(
-    helperPath,
-    ["move", "--x", String(Math.round(mapped.x)), "--y", String(Math.round(mapped.y))],
+  const point = await toQuartzPoint(exec, opts.x, opts.y, coordSpace);
+  const res = await exec.execShell(
+    `${shellQuote(helperPath)} move --x ${point.x} --y ${point.y}`,
     { timeoutMs: 10000 },
   );
   if (res.exitCode !== 0) {
@@ -616,7 +601,7 @@ export async function performMove(
   return {
     backendUsed: "cgevent",
     action: "move",
-    details: `CGEvent move to logical (${mapped.x}, ${mapped.y}) [input ${coordSpace} (${opts.x}, ${opts.y})]`,
+    details: `CGEvent move to (${opts.x}, ${opts.y})`,
   };
 }
 
@@ -641,25 +626,14 @@ export async function performScroll(
   );
   const coordSpace = opts.coordinateSpace ?? "logical";
   if (backend === "rfb") {
-    let targetX = opts.x;
-    let targetY = opts.y;
     await exec.withRfb(async (client) => {
-      const mapped = await resolveRfbCoords(
-        exec,
-        client.width,
-        client.height,
-        opts.x,
-        opts.y,
-        coordSpace,
-      );
-      targetX = mapped.x;
-      targetY = mapped.y;
-      await client.scroll(targetX, targetY, deltaY);
+      const mapped = await resolveRfbCoords(exec, client, opts.x, opts.y, coordSpace);
+      await client.scroll(mapped.x, mapped.y, deltaY);
     });
     return {
       backendUsed: "rfb",
       action: "scroll",
-      details: `RFB scroll deltaY=${deltaY} at framebuffer (${targetX}, ${targetY}) [input ${coordSpace} (${opts.x}, ${opts.y})]`,
+      details: `RFB scroll deltaY=${deltaY} at (${opts.x}, ${opts.y})`,
     };
   }
   if (backend === "driverkit") {
@@ -667,19 +641,10 @@ export async function performScroll(
       "Scroll is not supported by the DriverKit VirtualHID backend. Use the RFB or CGEvent backend for scroll.",
     );
   }
-  const mapped = await resolveNonRfbCoords(exec, opts.x, opts.y, coordSpace);
   const helperPath = exec.target.macosHelperPath ?? "/usr/local/bin/t3nokvm-macos";
-  const res = await exec.execBinary(
-    helperPath,
-    [
-      "scroll",
-      "--x",
-      String(Math.round(mapped.x)),
-      "--y",
-      String(Math.round(mapped.y)),
-      "--dy",
-      String(Math.round(deltaY)),
-    ],
+  const point = await toQuartzPoint(exec, opts.x, opts.y, coordSpace);
+  const res = await exec.execShell(
+    `${shellQuote(helperPath)} scroll --x ${point.x} --y ${point.y} --dy ${Math.round(deltaY)}`,
     { timeoutMs: 10000 },
   );
   if (res.exitCode !== 0) {
@@ -688,7 +653,7 @@ export async function performScroll(
   return {
     backendUsed: "cgevent",
     action: "scroll",
-    details: `CGEvent scroll deltaY=${deltaY} at logical (${mapped.x}, ${mapped.y}) [input ${coordSpace} (${opts.x}, ${opts.y})]`,
+    details: `CGEvent scroll deltaY=${deltaY} at (${opts.x}, ${opts.y})`,
   };
 }
 
@@ -710,15 +675,14 @@ export async function performTypeText(
     opts.isProtectedContext ?? false,
   );
   if (backend === "rfb") {
-    const keyDelayMs = opts.isProtectedContext
-      ? RFB_TYPE_DELAY_MS_PROTECTED
-      : RFB_TYPE_DELAY_MS_NORMAL;
-    await exec.withRfb(async (client) => {
-      await client.typeText(opts.text, keyDelayMs);
-      if (opts.pressEnter) {
-        await client.pressShortcut("return");
-      }
-    });
+    await withAsciiLayout(exec, () =>
+      exec.withRfb(async (client) => {
+        await client.typeText(opts.text);
+        if (opts.pressEnter) {
+          await client.pressShortcut("return");
+        }
+      }),
+    );
     return {
       backendUsed: "rfb",
       action: "type",
@@ -728,11 +692,9 @@ export async function performTypeText(
 
   if (backend === "driverkit") {
     const vhidPath = exec.target.vhidHelperPath ?? "/usr/local/bin/t3nokvm-vhid";
-    const args = opts.pressEnter ? ["-n", vhidPath, "type", "--enter"] : ["-n", vhidPath, "type"];
-    const res = await execDriverKit(exec, args, {
-      stdin: opts.text,
-      timeoutMs: 15000,
-    });
+    const res = await execDriverKit(exec, ["-n", vhidPath, "type", ...(opts.pressEnter ? ["--enter"] : [])],
+      { stdin: opts.text, timeoutMs: 15000 },
+    );
     if (res.exitCode !== 0) {
       throw new Error(`DriverKit type failed: ${res.stderr.trim()}`);
     }
@@ -744,11 +706,11 @@ export async function performTypeText(
   }
 
   const helperPath = exec.target.macosHelperPath ?? "/usr/local/bin/t3nokvm-macos";
-  const args = opts.pressEnter ? ["type", "--enter"] : ["type"];
-  const res = await exec.execBinary(helperPath, args, {
-    stdin: opts.text,
-    timeoutMs: 15000,
-  });
+  const enterFlag = opts.pressEnter ? " --enter" : "";
+  const res = await exec.execShell(
+    `${shellQuote(helperPath)} type${enterFlag}`,
+    { stdin: opts.text, timeoutMs: 15000 },
+  );
   if (res.exitCode !== 0) {
     throw new Error(`CGEvent type failed: ${res.stderr.trim()}`);
   }
@@ -773,9 +735,8 @@ export async function performKeyShortcut(
     opts.isProtectedContext ?? false,
   );
   if (backend === "rfb") {
-    await exec.withRfb(async (client) => {
-      await client.pressShortcut(opts.shortcut);
-    });
+    const press = () => exec.withRfb((client) => client.pressShortcut(opts.shortcut));
+    await (LAYOUT_DEPENDENT_KEYS.test(opts.shortcut) ? withAsciiLayout(exec, press) : press());
     return {
       backendUsed: "rfb",
       action: "key",
@@ -784,9 +745,9 @@ export async function performKeyShortcut(
   }
   if (backend === "driverkit") {
     const vhidPath = exec.target.vhidHelperPath ?? "/usr/local/bin/t3nokvm-vhid";
-    const res = await execDriverKit(exec, ["-n", vhidPath, "key", opts.shortcut], {
-      timeoutMs: 10000,
-    });
+    const res = await execDriverKit(exec, ["-n", vhidPath, "key", opts.shortcut],
+      { timeoutMs: 10000 },
+    );
     if (res.exitCode !== 0) {
       throw new Error(`DriverKit key shortcut failed: ${res.stderr.trim()}`);
     }
@@ -797,7 +758,10 @@ export async function performKeyShortcut(
     };
   }
   const helperPath = exec.target.macosHelperPath ?? "/usr/local/bin/t3nokvm-macos";
-  const res = await exec.execBinary(helperPath, ["key", opts.shortcut], { timeoutMs: 10000 });
+  const res = await exec.execShell(
+    `${shellQuote(helperPath)} key ${shellQuote(opts.shortcut)}`,
+    { timeoutMs: 10000 },
+  );
   if (res.exitCode !== 0) {
     throw new Error(`CGEvent key shortcut failed: ${res.stderr.trim()}`);
   }
@@ -811,8 +775,8 @@ export async function performKeyShortcut(
 /**
  * Zero-exposure session/dialog unlock: resolves the owner's configured login password
  * inside the trusted process and injects it directly into the active Lock Screen,
- * LoginWindow, or code-verified SecurityAgent prompt, followed by Return. The password
- * NEVER enters LLM context, MCP arguments, or audit logs.
+ * LoginWindow, or SecurityAgent prompt, followed by Return. The password NEVER enters
+ * LLM context, MCP arguments, or audit logs.
  */
 export async function performBrokeredUnlock(
   exec: TargetExecutor,
@@ -824,7 +788,10 @@ export async function performBrokeredUnlock(
      */
     requireProtectedTarget?: boolean;
     /** Optional test seams for deterministic health & focus verification. */
-    inspectHealthFn?: (exec: TargetExecutor) => Promise<Pick<MacHealthReport, "screenLocked">>;
+    inspectHealthFn?: (
+      exec: TargetExecutor,
+    ) => Promise<Pick<MacHealthReport, "screenLocked" | "restoreMachineState">>;
+    isScreenLockedFn?: (exec: TargetExecutor) => Promise<boolean | null>;
     inspectFocusFn?: (exec: TargetExecutor) => Promise<FocusInspectionResult>;
   } = {},
 ): Promise<InputResult> {
@@ -847,21 +814,24 @@ export async function performBrokeredUnlock(
     }
   };
 
-  let screenLocked: boolean;
-  if (opts.inspectHealthFn) {
-    const health = await opts.inspectHealthFn(exec);
-    screenLocked = health.screenLocked === true;
-  } else {
-    const prompts = await inspectActivePrompts(exec, { includeButtons: false }).catch(() => null);
-    let lockedVal = prompts?.screenLocked;
-    if (lockedVal === undefined) {
-      lockedVal = await inspectScreenLocked(exec).catch(() => null);
+  const waitForUnlock = async (): Promise<void> => {
+    const deadline = Date.now() + UNLOCK_TIMEOUT_MS;
+    while (Date.now() < deadline) {
+      if ((await (opts.isScreenLockedFn ?? isScreenLocked)(exec)) === false) return;
+      await new Promise((r) => setTimeout(r, 250));
     }
-    screenLocked = lockedVal === true;
-  }
+    throw new Error(
+      "The password was entered, but the screen is still locked. Check the configured login password and take a screenshot before trying again.",
+    );
+  };
+
+  const health = await (opts.inspectHealthFn ?? inspectMacHealth)(exec);
+  const screenLocked = health.screenLocked === true;
   if (!screenLocked) {
     await verifyFocus("initial focus check");
   }
+
+  const requester = screenLocked ? undefined : readPromptRequester(exec);
 
   const password = resolveSecret(
     exec.target.loginPasswordRef,
@@ -880,10 +850,9 @@ export async function performBrokeredUnlock(
       await verifyFocus("pre-injection focus re-check");
     }
     const vhidPath = exec.target.vhidHelperPath ?? "/usr/local/bin/t3nokvm-vhid";
-    const res = await execDriverKit(exec, ["-n", vhidPath, "type", "--enter"], {
-      stdin: password,
-      timeoutMs: 15000,
-    });
+    const res = await execDriverKit(exec, ["-n", vhidPath, "type", "--enter"],
+      { stdin: password, timeoutMs: 15000 },
+    );
     if (res.exitCode !== 0) {
       throw new Error(`DriverKit brokered unlock failed: ${res.stderr.trim()}`);
     }
@@ -891,11 +860,13 @@ export async function performBrokeredUnlock(
       backendUsed: "driverkit",
       action: "unlock-session",
       details: "Injected owner-brokered password + Return via DriverKit VirtualHID (secret redacted)",
+      requestedBy: await requester,
     };
   }
 
   // Default: inject directly over native RFB (`screensharingd`) which attaches to LoginWindow & Lock Screen
   await exec.withRfb(async (client) => {
+    await client.waitUntilInputWorks();
     if ((opts.wakeDisplay ?? true) && screenLocked) {
       await client.pressShortcut("shift");
       await new Promise((r) => setTimeout(r, 350));
@@ -906,12 +877,23 @@ export async function performBrokeredUnlock(
     await client.typeText(password, 25);
     await new Promise((r) => setTimeout(r, 120));
     await client.pressShortcut("return");
+    if (screenLocked) {
+      await client.confirmInput();
+      await waitForUnlock();
+    }
   });
 
   return {
     backendUsed: "rfb",
     action: "unlock-session",
     details: "Injected owner-brokered password + Return via native RFB screensharingd (secret redacted)",
+    requestedBy: await requester,
+    ...(screenLocked && relocksOnDisconnect(health)
+      ? {
+          warning:
+            "The screen unlocked, but this Mac locks it again when t3nokvm disconnects. To stop that, run once: t3nokvm recover --restore-state (or mac_recover_services with disableRestoreMachineState: true).",
+        }
+      : {}),
   };
 }
 
@@ -931,27 +913,19 @@ export async function manageVirtualDisplay(
 
   if (action === "stop") {
     const res = await exec.execShell(
-      `pkill -f "[t]3nokvm-macos virtual-display" 2>/dev/null || true; echo stopped`,
+      `pkill -f "t3nokvm-macos virtual-display" 2>/dev/null || true; echo stopped`,
       { timeoutMs: 6000 },
     );
-    invalidateLogicalSizeCache(exec.target.id);
     return { ok: true, output: res.stdout.trim() };
   }
 
-  const rawW = opts.width ?? 1920;
-  const rawH = opts.height ?? 1080;
-  if (!Number.isInteger(rawW) || rawW < 800 || rawW > 5120) {
-    throw new Error(`Invalid virtual display width ${rawW}: expected integer between 800 and 5120.`);
-  }
-  if (!Number.isInteger(rawH) || rawH < 600 || rawH > 2880) {
-    throw new Error(`Invalid virtual display height ${rawH}: expected integer between 600 and 2880.`);
-  }
+  const w = opts.width ?? 1920;
+  const h = opts.height ?? 1080;
   const hidpiFlag = opts.hiDpi === false ? "" : "--hidpi";
   const res = await exec.execShell(
-    `if [ ! -x ${shellQuote(helperPath)} ]; then echo "MISSING_HELPER"; exit 1; fi; nohup ${shellQuote(helperPath)} virtual-display --width ${rawW} --height ${rawH} ${hidpiFlag} >/tmp/t3nokvm-virtual-display.log 2>&1 & sleep 1; pgrep -fl "t3nokvm-macos virtual-display"`,
+    `if [ ! -x ${shellQuote(helperPath)} ]; then echo "MISSING_HELPER"; exit 1; fi; nohup ${shellQuote(helperPath)} virtual-display --width ${w} --height ${h} ${hidpiFlag} >/tmp/t3nokvm-virtual-display.log 2>&1 & sleep 1; pgrep -fl "t3nokvm-macos virtual-display"`,
     { timeoutMs: 10000 },
   );
-  invalidateLogicalSizeCache(exec.target.id);
   return {
     ok: res.exitCode === 0,
     output: (res.stdout + "\n" + res.stderr).trim(),

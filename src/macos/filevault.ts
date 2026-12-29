@@ -1,7 +1,8 @@
+import { runAsAdmin } from "./admin.js";
 import type { TargetConfig } from "../config/schema.js";
 import { resolveSecret } from "../security/secrets.js";
 import { buildSshBaseArgs, runCommand } from "../transport/ssh.js";
-import { TargetExecutor, targetConnectionFingerprint } from "../transport/target.js";
+import { defaultLocalUsername, TargetExecutor, targetConnectionFingerprint } from "../transport/target.js";
 
 interface FileVaultCapCacheEntry {
   architecture: string;
@@ -179,7 +180,7 @@ export async function triggerAuthenticatedReboot(
   }
 
   const target = exec.target;
-  const username = target.rfbUsername ?? target.sshUser ?? process.env["USER"];
+  const username = target.rfbUsername ?? target.sshUser ?? defaultLocalUsername();
   if (!username) {
     throw new Error(`No username configured for target "${target.id}"`);
   }
@@ -206,10 +207,10 @@ export async function triggerAuthenticatedReboot(
   ].join("");
 
   const delayFlag = delayMinutes > 0 ? `-delayminutes ${Math.round(delayMinutes)}` : "";
-  const res = await exec.execShell(
-    `sudo -n fdesetup authrestart -inputplist ${delayFlag}`,
-    { stdin: plist, timeoutMs: 15000, nonLogin: true },
-  );
+  const res = await runAsAdmin(exec, `fdesetup authrestart -inputplist ${delayFlag}`, {
+    stdin: plist,
+    timeoutMs: 15000,
+  });
 
   return {
     ok: res.exitCode === 0,
@@ -244,6 +245,12 @@ export async function unlockPrebootFileVaultOverSsh(
   if (target.sshHostKeyStrict === false) {
     throw new Error(
       `Refusing pre-boot FileVault unlock for "${target.id}": sshHostKeyStrict must be true (StrictHostKeyChecking=yes) before piping a FileVault password over SSH.`,
+    );
+  }
+
+  if (process.platform === "win32") {
+    throw new Error(
+      "Pre-boot FileVault unlock needs a POSIX controller (macOS, Linux, or WSL) because it drives SSH through a pseudo-terminal. Run `t3nokvm unlock-filevault` from one of those.",
     );
   }
 
@@ -359,9 +366,8 @@ export async function unlockPrebootFileVaultOverSsh(
   ].join("\n");
 
   const dest = `${user}@${target.host}`;
-  const pythonBin = process.platform === "win32" ? "python" : "python3";
   const unlock = await runCommand(
-    pythonBin,
+    "python3",
     ["-c", pyScript, String(target.sshPort), dest],
     { stdin: password, timeoutMs: 30000 },
   );

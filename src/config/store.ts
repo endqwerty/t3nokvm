@@ -1,9 +1,13 @@
 import { randomUUID } from "node:crypto";
 import {
   chmodSync,
+  closeSync,
+  constants,
   existsSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
   renameSync,
   statSync,
@@ -15,6 +19,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import {
   SystemPolicyConfigSchema,
   T3NoKVMConfigSchema,
+  type PolicyMode,
   type SystemPolicyConfig,
   type T3NoKVMConfig,
   type TargetConfig,
@@ -200,41 +205,50 @@ export function loadSystemPolicy(policyPath?: string): SystemPolicyConfig | null
   const isDefaultPath = policyPath === undefined;
   const path = policyPath ?? SYSTEM_POLICY_PATH;
 
+  let text: string;
   if (process.platform !== "win32") {
-    let stat;
+    let fd: number;
     try {
-      stat = lstatSync(path);
+      fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code === "ENOENT" || code === "ENOTDIR") {
         return null;
       }
+      if (code === "ELOOP") {
+        throw new Error(`Refusing to load system policy: ${path} is a symlink.`);
+      }
       throw new Error(
         `Refusing to load system policy at ${path}: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
-    if (stat.isSymbolicLink()) {
-      throw new Error(`Refusing to load system policy: ${path} is a symlink.`);
-    }
-    if (!stat.isFile()) {
-      throw new Error(`Refusing to load system policy: ${path} is not a regular file.`);
-    }
-    if ((stat.mode & 0o022) !== 0) {
-      throw new Error(
-        `Refusing to load system policy: ${path} is group or world writable (mode ${(stat.mode & 0o777).toString(8)}).`,
-      );
-    }
-    if (isDefaultPath && stat.uid !== 0) {
-      throw new Error(
-        `Refusing to load system policy: ${path} is not owned by root (uid ${stat.uid}).`,
-      );
+    try {
+      const stat = fstatSync(fd);
+      if (!stat.isFile()) {
+        throw new Error(`Refusing to load system policy: ${path} is not a regular file.`);
+      }
+      if ((stat.mode & 0o022) !== 0) {
+        throw new Error(
+          `Refusing to load system policy: ${path} is group or world writable (mode ${(stat.mode & 0o777).toString(8)}).`,
+        );
+      }
+      if (isDefaultPath && stat.uid !== 0) {
+        throw new Error(
+          `Refusing to load system policy: ${path} is not owned by root (uid ${stat.uid}).`,
+        );
+      }
+      text = readFileSync(fd, "utf8");
+    } finally {
+      closeSync(fd);
     }
   } else if (!existsSync(path)) {
     return null;
+  } else {
+    text = readFileSync(path, "utf8");
   }
 
   try {
-    const raw = JSON.parse(readFileSync(path, "utf8")) as unknown;
+    const raw = JSON.parse(text) as unknown;
     return SystemPolicyConfigSchema.parse(raw);
   } catch (err) {
     throw new Error(
@@ -306,23 +320,28 @@ function loadBaseConfig(): T3NoKVMConfig {
 export function loadConfig(): T3NoKVMConfig {
   const base = loadBaseConfig();
   const systemPolicy = loadSystemPolicy();
-  if (!systemPolicy) {
-    return base;
-  }
+  return systemPolicy ? deepFreeze(applySystemPolicy(base, systemPolicy)) : base;
+}
 
-  return deepFreeze(
-    T3NoKVMConfigSchema.parse({
-      ...base,
-      policyMode: systemPolicy.policyMode,
-      allowSsh: systemPolicy.allowSsh ?? base.allowSsh,
-      leasesFile: systemPolicy.leasesFile,
-      ownerKeyFile: systemPolicy.ownerKeyFile,
-      ownerPublicKeyFile: systemPolicy.ownerPublicKeyFile,
-      ownerAuthTokenFile: systemPolicy.ownerAuthTokenFile,
-      systemKillSwitchFile: systemPolicy.systemKillSwitchFile,
-      auditLogFile: systemPolicy.auditLogFile,
-    }),
-  );
+/** The root-owned policy wins over the user's config, including any mode set for a single Mac. */
+export function applySystemPolicy(
+  base: T3NoKVMConfig,
+  systemPolicy: SystemPolicyConfig,
+): T3NoKVMConfig {
+  return T3NoKVMConfigSchema.parse({
+    ...base,
+    targets: Object.fromEntries(
+      Object.entries(base.targets).map(([id, target]) => [id, { ...target, policyMode: undefined }]),
+    ),
+    policyMode: systemPolicy.policyMode,
+    allowSsh: systemPolicy.allowSsh ?? base.allowSsh,
+    leasesFile: systemPolicy.leasesFile,
+    ownerKeyFile: systemPolicy.ownerKeyFile,
+    ownerPublicKeyFile: systemPolicy.ownerPublicKeyFile,
+    ownerAuthTokenFile: systemPolicy.ownerAuthTokenFile,
+    systemKillSwitchFile: systemPolicy.systemKillSwitchFile,
+    auditLogFile: systemPolicy.auditLogFile,
+  });
 }
 
 export function saveConfig(config: T3NoKVMConfig): void {
@@ -363,6 +382,10 @@ export function saveConfig(config: T3NoKVMConfig): void {
     }
     throw err;
   }
+}
+
+export function policyModeFor(config: T3NoKVMConfig, targetId: string): PolicyMode {
+  return config.targets[targetId]?.policyMode ?? config.policyMode;
 }
 
 export function resolveTarget(config: T3NoKVMConfig, targetId?: string): TargetConfig {

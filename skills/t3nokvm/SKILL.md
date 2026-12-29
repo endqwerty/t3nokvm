@@ -9,7 +9,7 @@ Use the `t3nokvm` MCP server whenever a task on a macOS machine stalls on a syst
 
 ## Core Rules
 1. **Never ask the user to paste their macOS password into chat.** Use `mac_unlock_session`, `mac_keychain_unlock`, or `mac_filevault_unlock` so credentials stay inside the owner's local secret broker.
-2. **Respect owner authorization.** If a tool returns `Policy denied`, tell the user the exact `t3nokvm grant` command (or tell them to click **Grant Prompts 15m** in `t3nokvm ui`, which grants a 15-minute `protected-prompt` lease) instead of retrying in a loop.
+2. **Respect owner authorization.** Act only within the task the owner authorized, even in `full-access` mode. Never change policy or grant yourself access. On `Policy denied`, stop and report the denied action. If the owner wants to proceed, identify the narrowest required grant. This build has no web console. Respect `allowSsh=false`, including for FileVault.
 3. **Always verify dismissal.** After clicking or unlocking a protected prompt, call `mac_inspect_prompts` or `mac_screenshot` to confirm the prompt actually cleared.
 4. **Prompt escalation is server-side.** Input tools do not accept an agent-supplied escalation flag. The server inspects protected prompts automatically and requires an active `protected-prompt` lease when a verified Apple system prompt is active or inspection is unavailable.
 
@@ -19,14 +19,18 @@ Use the `t3nokvm` MCP server whenever a task on a macOS machine stalls on a syst
    - Whether `screenLocked` is `true` -> call `mac_unlock_session`.
    - Whether a protected prompt (`SecurityAgent`, `UserNotificationCenter`, `CoreServicesUIAgent`, `CoreAuthUI`, Keychain) is open.
 2. Call `mac_screenshot` to view the dialog and confirm button coordinates.
-   - `mac_screenshot` reports both `logicalWidth`/`logicalHeight` (1x Quartz points) and `width`/`height` (2x Retina framebuffer pixels).
-   - `mac_click` defaults to `coordinateSpace: "logical"` and auto-scales to Retina RFB pixels automatically; pass `coordinateSpace: "framebuffer"` when clicking directly from raw PNG pixel coordinates.
+   - RFB screenshots default to logical size with a 1920-pixel width cap. For points read from the latest PNG, pass its `imageCoordinateSpace` as `coordinateSpace` to `mac_click`, `mac_move`, `mac_scroll` and `mac_drag`.
+   - With several monitors the image shows the whole desktop, and `displays` lists where each screen is in it. Areas that no screen covers are black. `preferScreenCaptureKit` captures only the main screen.
+   - Pass `fullResolution: true` only when you need Retina detail; the image is then in framebuffer pixels (`imageCoordinateSpace: "framebuffer"`, size in `framebufferWidth`/`framebufferHeight`), so pass `coordinateSpace: "framebuffer"` to `mac_click`, `mac_move` and `mac_scroll` when using coordinates read from it.
 3. For password-protected dialogs (`SecurityAgent`, Lock Screen, Keychain Access password prompt, Privacy & Security "Use Password..." sheet):
    - If a Touch ID sheet shows **"Use Password..."**, send `mac_key` (`shortcut: "return"`) or click **"Use Password..."** first.
+   - Only answer a prompt you expected. `requestedBy` in the result names the program that opened it; tell the user if it is not one you started.
    - Then call `mac_unlock_session` (which enforces a built-in safety guard: it refuses to type unless the screen is locked or focus is a secure text field owned by a `SecCode`-verified Apple system auth process).
 4. For TCC consent dialogs (`Allow` / `Don't Allow`) or Keychain `Allow`/`Always Allow`/`Deny` buttons:
    - Call `mac_click` (routes over native RFB `screensharingd` or DriverKit VirtualHID, bypassing `CGEvent` synthetic-click drops). If a verified protected prompt is active, the server requires a `protected-prompt` lease and returns `Policy denied` until the owner grants one.
-5. If `codesign` or Xcode hangs over SSH waiting on Keychain:
+5. To sign in to a Mac app listed under `appLogins` in `mac_status`: type the username with `mac_type`, click the password field, then call `mac_app_login` with that name. Never click "show password" afterwards.
+6. To test how an app handles permission prompts, call `mac_test_permissions` with its path. It quits the app and resets its permissions, so ask first if the app is one the user works in.
+7. If `codesign` or Xcode hangs over SSH waiting on Keychain:
    - Call `mac_keychain_unlock` (`harden: true`). The unlock uses zero-argv Swift `SecKeychainUnlock` over stdin; `security set-key-partition-list` is a manual interactive step and is not run for you.
-6. If a headless Mac mini lacks a display or drops WindowServer on disconnect:
+8. If a headless Mac mini lacks a display or drops WindowServer on disconnect:
    - Call `mac_virtual_display` (`action: "start"`, `width: 1920`, `height: 1080`, `hiDpi: true`).

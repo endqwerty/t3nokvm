@@ -13,6 +13,7 @@ import {
   getOwnerPublicKeyPath,
   getSystemKillSwitchPath,
   loadConfig,
+  policyModeFor,
   resolveTarget,
 } from "../config/store.js";
 import {
@@ -20,11 +21,13 @@ import {
   manageVirtualDisplay,
   performBrokeredUnlock,
   performClick,
+  performDrag,
   performKeyShortcut,
   performMove,
   performScroll,
   performTypeText,
 } from "../macos/backends.js";
+import { performAppLogin } from "../macos/app-login.js";
 import { pullMacClipboard, pushMacClipboard } from "../macos/clipboard.js";
 import {
   getFileVaultStatus,
@@ -42,27 +45,41 @@ import {
   inspectMacPowerCapabilities,
 } from "../macos/power.js";
 import {
-  detectProtectedPrompts,
-  inspectActivePrompts,
-  inspectFocus,
+  inspectPromptPositions,
   type FocusInspectionResult,
   type PromptInspectionResult,
 } from "../macos/prompts.js";
 import { executePowerCycle } from "../power/provider.js";
 import { sendWakeOnLan } from "../power/wol.js";
+import { DEFAULT_DRAG_MS, MAX_DRAG_MS, MAX_SCROLL_DELTA } from "../rfb/client.js";
 import { AuditLogger } from "../security/audit.js";
+import { enforceInputGuard } from "../security/input-guard.js";
 import { PolicyEngine, type Capability } from "../security/policy.js";
 import { inspectTargetSecretWarnings } from "../security/secrets.js";
-import { evictRfbPool, TargetExecutor } from "../transport/target.js";
+import { RfbPool } from "../transport/rfb-pool.js";
+import { TargetExecutor, type RfbConnections } from "../transport/target.js";
+import { PERMISSION_TEST_WAIT_SECONDS, runPermissionTest } from "../verify/permission-test.js";
 import { runMacVerificationSuite } from "../verify/runner.js";
-import { resolveVerificationScenarioIds } from "../verify/scenarios.js";
+import {
+  requiredVerifyCapabilities,
+  resolveVerificationScenarioIds,
+} from "../verify/scenarios.js";
 
 export interface CreateServerOptions {
   config?: T3NoKVMConfig;
   actor?: string;
   inspectPrompts?: (exec: TargetExecutor) => Promise<PromptInspectionResult>;
   inspectFocus?: (exec: TargetExecutor) => Promise<FocusInspectionResult>;
+  /** Keeps Screen Sharing connections open between tool calls. Without it every call reconnects. */
+  rfbConnections?: RfbConnections;
 }
+
+const CoordinateSpaceArg = z
+  .enum(["logical", "framebuffer", "image"])
+  .optional()
+  .describe(
+    "Use image for pixels from the last screenshot, logical for desktop points, or framebuffer for raw Retina pixels.",
+  );
 
 function isPathInside(parent: string, candidate: string): boolean {
   const rel = relative(parent, candidate);
@@ -188,6 +205,19 @@ function sanitizeSecurityWarnings(warnings: string[]): string[] {
   return safe;
 }
 
+function createPolicy(config: T3NoKVMConfig, targetId: string): PolicyEngine {
+  return new PolicyEngine(
+    policyModeFor(config, targetId),
+    getKillSwitchPath(config),
+    getLeasesPath(config),
+    {
+      systemKillSwitchFile: getSystemKillSwitchPath(config),
+      ownerKeyFile: getOwnerKeyPath(config),
+      ownerPublicKeyFile: getOwnerPublicKeyPath(config),
+    },
+  );
+}
+
 export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServer {
   const getConfig = () => options.config ?? loadConfig();
   const actor = options.actor ?? "t3-code-agent";
@@ -197,17 +227,13 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
     version: "0.3.0",
   });
 
-  function createPolicy(config: T3NoKVMConfig): PolicyEngine {
-    return new PolicyEngine(
-      config.policyMode,
-      getKillSwitchPath(config),
-      getLeasesPath(config),
-      {
-        systemKillSwitchFile: getSystemKillSwitchPath(config),
-        ownerKeyFile: getOwnerKeyPath(config),
-        ownerPublicKeyFile: getOwnerPublicKeyPath(config),
-      },
-    );
+  function checkSsh(config: T3NoKVMConfig, target: ReturnType<typeof resolveTarget>, action: string,
+    capability: Capability, audit: AuditLogger, metadata?: Record<string, unknown>): void {
+    if (!config.allowSsh && (target.mode === "ssh" || action === "mac_filevault_preboot-unlock")) {
+      const reason = "SSH access is disabled by configuration (allowSsh=false).";
+      audit.record({ actor, target: target.id, action, capability, decision: "deny", reason, metadata });
+      throw new Error(`Policy denied "${action}": ${reason}`);
+    }
   }
 
   function guard(
@@ -223,28 +249,12 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
   } {
     const config = getConfig();
     const target = resolveTarget(config, targetId);
-    const policy = createPolicy(config);
+    const policy = createPolicy(config, target.id);
     const audit = new AuditLogger(getAuditLogPath(config));
 
-    if (!config.allowSsh && (target.mode === "ssh" || action === "mac_filevault_preboot-unlock")) {
-      const reason = "SSH access is disabled by configuration (allowSsh=false).";
-      audit.record({
-        actor,
-        target: target.id,
-        action,
-        capability,
-        decision: "deny",
-        reason,
-        metadata,
-      });
-      throw new Error(`Policy denied "${action}": ${reason}`);
-    }
-
+    checkSsh(config, target, action, capability, audit, metadata);
     const decision = policy.evaluate(capability, target.id);
     if (!decision.allowed) {
-      if (policy.isKilled()) {
-        evictRfbPool();
-      }
       audit.record({
         actor,
         target: target.id,
@@ -267,128 +277,33 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
       metadata,
     });
 
-    return {
-      config,
-      exec: new TargetExecutor(target, { poolRfb: true, allowSsh: config.allowSsh }),
-      audit,
-      policy,
-    };
+    return { config, exec: new TargetExecutor(target, { connections: options.rfbConnections, allowSsh: config.allowSsh }), audit, policy };
   }
 
-  /**
-   * Server-side fail-closed guard for ALL input tools (mac_click, mac_move, mac_scroll,
-   * mac_type, mac_key). Always inspects protected prompts strictly server-side; if a
-   * protected prompt is detected OR inspection fails/is unavailable, escalates to
-   * requiring an active "protected-prompt" lease.
-   */
+  /** Server-side fail-closed guard for ALL input tools (shared with the CLI). */
   async function guardInput(
     action: string,
     targetId: string | undefined,
     metadata?: Record<string, unknown>,
-  ): Promise<{
-    config: T3NoKVMConfig;
-    exec: TargetExecutor;
-    audit: AuditLogger;
-    policy: PolicyEngine;
-    protectedActive: boolean;
-  }> {
+  ): Promise<{ exec: TargetExecutor; protectedActive: boolean }> {
     const config = getConfig();
     const target = resolveTarget(config, targetId);
-    const policy = createPolicy(config);
     const audit = new AuditLogger(getAuditLogPath(config));
-
-    if (!config.allowSsh && (target.mode === "ssh" || action === "mac_filevault_preboot-unlock")) {
-      const reason = "SSH access is disabled by configuration (allowSsh=false).";
-      audit.record({
+    checkSsh(config, target, action, "input", audit, metadata);
+    const exec = new TargetExecutor(target, { connections: options.rfbConnections, allowSsh: config.allowSsh });
+    const { protectedActive } = await enforceInputGuard(
+      {
         actor,
-        target: target.id,
-        action,
-        capability: "input",
-        decision: "deny",
-        reason,
-        metadata,
-      });
-      throw new Error(`Policy denied "${action}": ${reason}`);
-    }
-
-    const exec = new TargetExecutor(target, { poolRfb: true, allowSsh: config.allowSsh });
-
-    if (policy.isKilled() || config.policyMode === "observe") {
-      if (policy.isKilled()) {
-        evictRfbPool();
-      }
-      const earlyDecision = policy.evaluate("input", target.id);
-      audit.record({
-        actor,
-        target: target.id,
-        action,
-        capability: "input",
-        decision: "deny",
-        reason: earlyDecision.reason,
-        metadata,
-      });
-      throw new Error(`Policy denied "${action}": ${earlyDecision.reason}`);
-    }
-
-    const promptCheck = await detectProtectedPrompts(exec, options.inspectPrompts, {
-      includeButtons: false,
-    });
-    let focus: FocusInspectionResult | null = null;
-    let focusError: string | undefined;
-    let focusProtected = false;
-    if (!promptCheck.protectedActive) {
-      try {
-        focus = await (options.inspectFocus ?? inspectFocus)(exec);
-        focusProtected =
-          focus.available && (focus.isSecureTextField || focus.ownedByProtectedAuth);
-      } catch (err) {
-        focusError = err instanceof Error ? err.message : String(err);
-      }
-    }
-    const protectedActive = promptCheck.protectedActive || focusProtected;
-    const cap: Capability = protectedActive ? "protected-prompt" : "input";
-    const focusReason = focusProtected
-      ? `Protected focus detected (isSecureTextField=${Boolean(focus?.isSecureTextField)}, ownedByProtectedAuth=${Boolean(focus?.ownedByProtectedAuth)}, verifiedCodeSignature=${String(focus?.verifiedCodeSignature ?? "unknown")}).`
-      : focus
-        ? `Focus inspection did not require protected context (available=${focus.available}).`
-        : promptCheck.protectedActive
-          ? "Focus inspection skipped because a protected prompt is already active."
-          : `Focus inspection failed (${focusError ?? "unavailable"}).`;
-    const reason = `${promptCheck.reason} ${focusReason}`;
-    const fullMeta = {
-      ...metadata,
-      protectedContext: protectedActive,
-      promptInspectionAvailable: promptCheck.available,
-      promptFailClosed: promptCheck.failClosed,
-      focusProtected,
-      focusInspectionAvailable: focus?.available ?? false,
-    };
-
-    const decision = policy.evaluate(cap, target.id);
-    if (!decision.allowed) {
-      audit.record({
-        actor,
-        target: target.id,
-        action,
-        capability: cap,
-        decision: "deny",
-        reason: `${decision.reason} [${reason}]`,
-        metadata: fullMeta,
-      });
-      throw new Error(`Policy denied "${action}": ${decision.reason}`);
-    }
-
-    audit.record({
-      actor,
-      target: target.id,
+        exec,
+        policy: createPolicy(config, exec.target.id),
+        audit,
+        inspectPrompts: options.inspectPrompts,
+        inspectFocus: options.inspectFocus,
+      },
       action,
-      capability: cap,
-      decision: "allow",
-      reason: `${decision.reason} [${reason}]`,
-      metadata: fullMeta,
-    });
-
-    return { config, exec, audit, policy, protectedActive };
+      metadata,
+    );
+    return { exec, protectedActive };
   }
 
   // 1. mac_status
@@ -399,12 +314,12 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
       target: z.string().optional().describe("Configured target Mac ID (defaults to config.defaultTarget)"),
     },
     async ({ target }) => {
-      const { config, exec, policy } = guard("observe", "mac_status", target);
+      const { exec, policy } = guard("observe", "mac_status", target);
       const [health, keychain, filevault, prompts] = await Promise.all([
         inspectMacHealth(exec),
         getKeychainStatus(exec).catch((e) => ({ error: String(e) })),
         getFileVaultStatus(exec).catch((e) => ({ error: String(e) })),
-        inspectActivePrompts(exec).catch((e) => ({ error: String(e) })),
+        inspectPromptPositions(exec).catch((e) => ({ error: String(e) })),
       ]);
 
       return {
@@ -414,7 +329,8 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
             text: JSON.stringify(
               {
                 target: exec.target.id,
-                policyMode: config.policyMode,
+                appLogins: Object.keys(exec.target.appLogins),
+                policyMode: policy.mode,
                 killSwitchActive: policy.isKilled(),
                 activeLeases: policy.listActiveLeases(),
                 leasesIntegrity: policy.verifyLeasesIntegrity(),
@@ -445,22 +361,22 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
         .boolean()
         .optional()
         .describe("Use ScreenCaptureKit via t3nokvm-macos helper when available instead of RFB"),
-      maxWidth: z
-        .number()
-        .int()
-        .min(0)
+      maxWidth: z.number().int().min(0).optional().describe("Maximum PNG width for RFB, default 1920. Zero disables the cap."),
+      fullResolution: z
+        .boolean()
         .optional()
-        .describe("Maximum returned PNG width in pixels (default 1920 to keep 4K/5K payloads compact; pass 0 for native resolution)"),
+        .describe(
+          "Return raw Retina framebuffer pixels without a width cap",
+        ),
     },
-    async ({ target, preferScreenCaptureKit, maxWidth }) => {
-      const effectiveMaxWidth = maxWidth ?? 1920;
+    async ({ target, preferScreenCaptureKit, fullResolution, maxWidth }) => {
       const { exec } = guard("observe", "mac_screenshot", target, {
         preferScreenCaptureKit: Boolean(preferScreenCaptureKit),
-        maxWidth: effectiveMaxWidth,
+        fullResolution: Boolean(fullResolution),
       });
       const [capture, prompts] = await Promise.all([
-        captureScreenshot(exec, Boolean(preferScreenCaptureKit), { maxWidth: effectiveMaxWidth }),
-        inspectActivePrompts(exec).catch(() => null),
+        captureScreenshot(exec, Boolean(preferScreenCaptureKit), !fullResolution, fullResolution ? 0 : maxWidth ?? 1920),
+        inspectPromptPositions(exec).catch(() => null),
       ]);
 
       return {
@@ -477,13 +393,13 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
                 backendUsed: capture.backendUsed,
                 width: capture.width,
                 height: capture.height,
+                imageCoordinateSpace: capture.imageCoordinateSpace,
                 framebufferWidth: capture.framebufferWidth,
                 framebufferHeight: capture.framebufferHeight,
                 logicalWidth: capture.logicalWidth,
                 logicalHeight: capture.logicalHeight,
                 scaleFactor: capture.scaleFactor,
-                imageScaleToLogical: capture.imageScaleToLogical,
-                imageScaleToFramebuffer: capture.imageScaleToFramebuffer,
+                displays: capture.displays,
                 desktopName: capture.desktopName,
                 prompts,
               },
@@ -505,7 +421,7 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
     },
     async ({ target }) => {
       const { exec } = guard("observe", "mac_inspect_prompts", target);
-      const result = await inspectActivePrompts(exec);
+      const result = await inspectPromptPositions(exec);
       return {
         content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
       };
@@ -523,10 +439,7 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
       button: z.enum(["left", "middle", "right"]).optional(),
       clickCount: z.number().int().min(1).max(3).optional(),
       backend: BackendTypeSchema.optional(),
-      coordinateSpace: z
-        .enum(["logical", "framebuffer", "image"])
-        .optional()
-        .describe("Coordinate system: 'logical' (1x Quartz/AX points), 'framebuffer' (unscaled RFB pixels), or 'image' (pixels read from the last mac_screenshot PNG)"),
+      coordinateSpace: CoordinateSpaceArg,
     },
     async ({ target, x, y, button, clickCount, backend, coordinateSpace }) => {
       const { exec, protectedActive } = await guardInput("mac_click", target, {
@@ -563,10 +476,7 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
       x: z.number(),
       y: z.number(),
       backend: BackendTypeSchema.optional(),
-      coordinateSpace: z
-        .enum(["logical", "framebuffer", "image"])
-        .optional()
-        .describe("Coordinate system: 'logical' (1x Quartz/AX points), 'framebuffer' (unscaled RFB pixels), or 'image' (pixels read from the last mac_screenshot PNG)"),
+      coordinateSpace: CoordinateSpaceArg,
     },
     async ({ target, x, y, backend, coordinateSpace }) => {
       const { exec, protectedActive } = await guardInput("mac_move", target, {
@@ -596,12 +506,9 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
       target: z.string().optional(),
       x: z.number(),
       y: z.number(),
-      deltaY: z.number().int(),
+      deltaY: z.number().int().min(-MAX_SCROLL_DELTA).max(MAX_SCROLL_DELTA),
       backend: BackendTypeSchema.optional(),
-      coordinateSpace: z
-        .enum(["logical", "framebuffer", "image"])
-        .optional()
-        .describe("Coordinate system: 'logical' (1x Quartz/AX points), 'framebuffer' (unscaled RFB pixels), or 'image' (pixels read from the last mac_screenshot PNG)"),
+      coordinateSpace: CoordinateSpaceArg,
     },
     async ({ target, x, y, deltaY, backend, coordinateSpace }) => {
       const { exec, protectedActive } = await guardInput("mac_scroll", target, {
@@ -625,13 +532,44 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
     },
   );
 
-  // 7. mac_type
+  // 7. mac_drag
+  server.tool(
+    "mac_drag",
+    "Press the left button at (fromX, fromY), drag to (toX, toY) and release. Use it to select text, move or resize windows, drag files, and move sliders. Raise durationMs if an app misses a fast drag. Escalates to requiring a protected-prompt lease when a protected prompt is active or prompt inspection is unavailable.",
+    {
+      target: z.string().optional(),
+      fromX: z.number(),
+      fromY: z.number(),
+      toX: z.number(),
+      toY: z.number(),
+      durationMs: z
+        .number()
+        .int()
+        .min(0)
+        .max(MAX_DRAG_MS)
+        .optional()
+        .describe(`How long the movement takes (default ${DEFAULT_DRAG_MS})`),
+      coordinateSpace: CoordinateSpaceArg,
+    },
+    async ({ target, ...drag }) => {
+      const { exec } = await guardInput("mac_drag", target, {
+        ...drag,
+        coordinateSpace: drag.coordinateSpace ?? "logical",
+      });
+      const res = await performDrag(exec, drag);
+      return {
+        content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
+      };
+    },
+  );
+
+  // 8. mac_type
   server.tool(
     "mac_type",
     "Type non-secret text into the focused macOS UI element. Never pass passwords here; use mac_unlock_session or mac_keychain_unlock for owner-brokered credentials. Escalates to requiring a protected-prompt lease when a protected prompt is active or prompt inspection is unavailable.",
     {
       target: z.string().optional(),
-      text: z.string(),
+      text: z.string().max(4096),
       pressEnter: z.boolean().optional(),
       backend: BackendTypeSchema.optional(),
     },
@@ -653,7 +591,7 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
     },
   );
 
-  // 8. mac_key
+  // 9. mac_key
   server.tool(
     "mac_key",
     "Send a macOS key or shortcut (e.g., 'return', 'escape', 'tab', 'cmd+space', 'cmd+w'). Escalates to requiring a protected-prompt lease when a protected prompt is active or prompt inspection is unavailable.",
@@ -678,7 +616,7 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
     },
   );
 
-  // 9. mac_unlock_session (Zero-Exposure Secret Broker!)
+  // 10. mac_unlock_session (Zero-Exposure Secret Broker!)
   server.tool(
     "mac_unlock_session",
     "Unlock the macOS Lock Screen, LoginWindow, or an active SecurityAgent password dialog using the owner-brokered password. The password never enters the model context or logs.",
@@ -688,21 +626,39 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
       backend: BackendTypeSchema.optional(),
     },
     async ({ target, wakeDisplay, backend }) => {
-      const { exec } = guard("unlock-session", "mac_unlock_session", target, {
+      const { exec, audit } = guard("unlock-session", "mac_unlock_session", target, {
         wakeDisplay: wakeDisplay ?? true,
         backend: backend ?? "auto",
       });
       const res = await performBrokeredUnlock(exec, { wakeDisplay, backend });
+      audit.recordPromptRequester(actor, exec.target.id, res.requestedBy);
       return {
         content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
       };
     },
   );
 
-  // 10. mac_keychain_unlock
+  server.tool(
+    "mac_app_login",
+    "Type a password the owner saved for one app into that app's focused password field, without the password entering the model context. Refuses unless the app in front has the code signature the owner enrolled. mac_status lists the saved logins. Focus the password field first; type usernames with mac_type.",
+    {
+      target: z.string().optional(),
+      name: z.string().describe("Name of the saved login"),
+      submit: z.boolean().optional().describe("Press Return after the password (default true)"),
+    },
+    async ({ target, name, submit }) => {
+      const { exec } = guard("app-login", "mac_app_login", target, { name, submit });
+      const res = await performAppLogin(exec, { name, submit });
+      return {
+        content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
+      };
+    },
+  );
+
+  // 11. mac_keychain_unlock
   server.tool(
     "mac_keychain_unlock",
-    "Unlock macOS login.keychain-db using the owner-brokered password without exposing it to the agent, and optionally harden settings to stop disconnects and sleep from locking the keychain.",
+    "Unlock macOS login.keychain-db using the owner-brokered password without exposing it to the agent, and optionally harden settings to stop disconnects and sleep from locking the keychain. Over SSH, macOS applies the unlock only to that one login; for a Keychain prompt on the screen use mac_unlock_session.",
     {
       target: z.string().optional(),
       harden: z
@@ -728,7 +684,7 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
     },
   );
 
-  // 11. mac_filevault_unlock
+  // 12. mac_filevault_unlock
   server.tool(
     "mac_filevault_unlock",
     "Unlock a FileVault-locked Apple Silicon Mac running macOS 26+ (Tahoe) over native pre-boot SSH, or perform an authenticated reboot (fdesetup authrestart) on macOS 13-27.",
@@ -752,9 +708,7 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
       });
 
       if (action === "preboot-unlock") {
-        const res = await unlockPrebootFileVaultOverSsh(exec.target, {
-          allowSsh: config.allowSsh,
-        });
+        const res = await unlockPrebootFileVaultOverSsh(exec.target, { allowSsh: config.allowSsh });
         return {
           content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
         };
@@ -767,7 +721,7 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
     },
   );
 
-  // 12. mac_recover_services
+  // 13. mac_recover_services
   server.tool(
     "mac_recover_services",
     "Heal hung macOS remote-control services without rebooting: restarts stuck pboard (clipboard daemon), optionally restarts screensharingd, sets RestoreMachineState=NO to stop disconnect locks, and starts caffeinate.",
@@ -803,7 +757,7 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
     },
   );
 
-  // 13. mac_virtual_display
+  // 14. mac_virtual_display
   server.tool(
     "mac_virtual_display",
     "Inspect, start, or stop a persistent headless CGVirtualDisplay via t3nokvm-macos (eliminating physical HDMI dummy plugs and display-collapse locks).",
@@ -829,7 +783,7 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
     },
   );
 
-  // 14. mac_verify_prompts
+  // 15. mac_verify_prompts
   server.tool(
     "mac_verify_prompts",
     "Run the empirical macOS verification harness on the target Mac across RFB, DriverKit HID, and CGEvent backends and write a Markdown + JSON evidence report.",
@@ -853,26 +807,19 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
         scenarioIds: selectedScenarioIds,
       };
       const { exec } = guard("protected-prompt", "mac_verify_prompts", target, verifyMeta);
-      if (selectedScenarioIds.includes("virtual-display-headless")) {
-        guard("virtual-display", "mac_verify_prompts", target, verifyMeta);
-      }
-      if (
-        includeDestructive &&
-        selectedScenarioIds.includes("pboard-hang-immunity-and-recovery")
-      ) {
-        guard("service-recovery", "mac_verify_prompts", target, verifyMeta);
-      }
-      if (includeDestructive && exec.target.loginPasswordRef) {
-        if (selectedScenarioIds.includes("keychain-status-unlock-and-hardening")) {
-          guard("keychain", "mac_verify_prompts", target, verifyMeta);
-        }
-        if (selectedScenarioIds.includes("lock-screen-capture-and-unlock")) {
-          guard("unlock-session", "mac_verify_prompts", target, verifyMeta);
-        }
+      const caps = requiredVerifyCapabilities(
+        selectedScenarioIds,
+        Boolean(includeDestructive),
+        Boolean(exec.target.loginPasswordRef),
+      );
+      for (const cap of caps.filter((c) => c !== "protected-prompt")) {
+        guard(cap, "mac_verify_prompts", target, verifyMeta);
       }
       const outDir =
         requestedOutDir ?? resolveSafeVerificationOutputDir(undefined, exec.target.id);
-      const { report, jsonPath, markdownPath } = await runMacVerificationSuite(exec, {
+      // The disconnect scenario needs every connection to really close.
+      const oneShotExec = new TargetExecutor(exec.target);
+      const { report, jsonPath, markdownPath } = await runMacVerificationSuite(oneShotExec, {
         outputDir: outDir,
         includeDestructive,
         scenarioIds: selectedScenarioIds,
@@ -888,7 +835,35 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
     },
   );
 
-  // 15. mac_clipboard (explicit timeout-isolated push/pull, never auto-synced)
+  server.tool(
+    "mac_test_permissions",
+    "Test how a Mac app handles permission prompts. Resets the app's permissions, opens it, presses Don't Allow on every prompt, then repeats with Allow. Returns what macOS recorded for each and whether the app kept running, and saves screenshots with a Markdown + JSON report. The app is quit and its permissions are reset again at the end. Permissions that only System Settings can allow are reported as manual.",
+    {
+      target: z.string().optional(),
+      app: z.string().describe("Full path of the app on the Mac, such as /Applications/Example.app"),
+      waitSeconds: z
+        .number()
+        .int()
+        .min(1)
+        .max(300)
+        .optional()
+        .describe(`How long to wait for the next prompt (default ${PERMISSION_TEST_WAIT_SECONDS})`),
+      outputDir: z.string().optional(),
+    },
+    async ({ target, app, waitSeconds, outputDir }) => {
+      const requestedOutDir =
+        outputDir !== undefined ? resolveSafeVerificationOutputDir(outputDir, target ?? "") : undefined;
+      const { exec } = guard("protected-prompt", "mac_test_permissions", target, { app });
+      const res = await runPermissionTest(exec, {
+        app,
+        waitSeconds,
+        outputDir: requestedOutDir ?? resolveSafeVerificationOutputDir(undefined, exec.target.id),
+      });
+      return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+    },
+  );
+
+  // 16. mac_clipboard (explicit timeout-isolated push/pull, never auto-synced)
   server.tool(
     "mac_clipboard",
     "Explicitly pull or push Mac clipboard text with a strict 2-second deadline, decoupled from RFB video/input so a hung pboard never stalls control.",
@@ -911,7 +886,7 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
     },
   );
 
-  // 16. mac_wake_on_lan
+  // 17. mac_wake_on_lan
   server.tool(
     "mac_wake_on_lan",
     "Send Wake-on-LAN UDP magic packets to wake a sleeping Mac on the local subnet without external hardware.",
@@ -938,7 +913,7 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
     },
   );
 
-  // 17. mac_power_status
+  // 18. mac_power_status
   server.tool(
     "mac_power_status",
     "Inspect or configure native macOS power/freeze recovery (pmset autorestart, Wake-on-LAN womp, systemsetup restartfreeze, Ethernet MAC, and Apple Lights Out Management hardware eligibility).",
@@ -970,7 +945,7 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
     },
   );
 
-  // 18. mac_power_cycle (optional smart plug adapter with cooldown interlock)
+  // 19. mac_power_cycle (optional smart plug adapter with cooldown interlock)
   server.tool(
     "mac_power_cycle",
     "Trigger an optional owner-configured smart plug (Shelly Gen2, Tasmota, Home Assistant, Generic HTTP) to hard power-cycle a frozen AC-powered desktop Mac (Mac mini/Studio/Pro) with a device-side auto-restore timer and 120s cooldown.",
@@ -995,19 +970,21 @@ export function createNoKvmMcpServer(options: CreateServerOptions = {}): McpServ
   return server;
 }
 
+/** Unreadable configuration counts as killed. */
+function isKilledNow(): boolean {
+  try {
+    const config = loadConfig();
+    return createPolicy(config, config.defaultTarget).isKilled();
+  } catch {
+    return true;
+  }
+}
+
 export async function startStdioMcpServer(): Promise<void> {
-  const server = createNoKvmMcpServer();
-  const transport = new StdioServerTransport();
-  transport.onclose = () => {
-    evictRfbPool();
-  };
-  process.once("SIGINT", () => {
-    evictRfbPool(undefined, { syncOnly: true });
-    process.exit(130);
-  });
-  process.once("SIGTERM", () => {
-    evictRfbPool(undefined, { syncOnly: true });
-    process.exit(143);
-  });
-  await server.connect(transport);
+  const rfbConnections = new RfbPool({ isKilled: isKilledNow });
+  const server = createNoKvmMcpServer({ rfbConnections });
+  process.stdin.once("end", () => rfbConnections.drain());
+  process.once("SIGINT", () => process.exit(130));
+  process.once("SIGTERM", () => process.exit(143));
+  await server.connect(new StdioServerTransport());
 }

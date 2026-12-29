@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { getFileVaultStatus } from "../macos/filevault.js";
 import { inspectMacHealth, recoverMacServices } from "../macos/health.js";
 import { getKeychainStatus, unlockKeychain } from "../macos/keychain.js";
-import { inspectActivePrompts } from "../macos/prompts.js";
+import { inspectPromptPositions } from "../macos/prompts.js";
 import {
   captureScreenshot,
   manageVirtualDisplay,
@@ -56,12 +56,47 @@ function pngByteDiffRatio(a: Buffer, b: Buffer): number {
   return diff / Math.max(a.length, b.length);
 }
 
+/** Creates a new artifact file; refuses to follow or overwrite anything already at `path`. */
+export function writeArtifact(path: string, data: string | Buffer): void {
+  writeFileSync(path, data, { flag: "wx", mode: 0o600 });
+}
+
+const PROBE_JOB = "com.t3nokvm.verify-probe";
+const PROBE_PLIST = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>${PROBE_JOB}</string>
+<key>RunAtLoad</key><true/>
+<key>ProgramArguments</key><array>
+<string>/usr/bin/osascript</string><string>-e</string>
+<string>do shell script "true" with prompt "t3nokvm verify test. Safe to cancel." with administrator privileges</string>
+</array></dict></plist>
+`;
+
+/**
+ * Opens a harmless administrator password prompt on the Mac's screen. It runs as a launchd job in
+ * the desktop session because a prompt requested from an SSH session fails without appearing.
+ */
+async function showProbePrompt(exec: TargetExecutor): Promise<void> {
+  const res = await exec.execShell(
+    'd=$(mktemp -d) && cat > "$d/probe.plist" && launchctl bootstrap "gui/$(id -u)" "$d/probe.plist"; s=$?; rm -rf "$d"; sleep 1.5; exit $s',
+    { stdin: PROBE_PLIST, timeoutMs: 8000 },
+  );
+  if (res.exitCode !== 0) {
+    throw new Error(`Could not open a test prompt in the desktop session: ${res.stderr.trim() || `exit ${res.exitCode}`}`);
+  }
+}
+
+async function dismissProbePrompt(exec: TargetExecutor): Promise<void> {
+  await exec.execShell(`launchctl bootout "gui/$(id -u)/${PROBE_JOB}" 2>/dev/null || true`, { timeoutMs: 4000 });
+}
+
 export async function runMacVerificationSuite(
   exec: TargetExecutor,
   options: RunVerifyOptions,
 ): Promise<{ report: VerificationReport; jsonPath: string; markdownPath: string }> {
   const selectedIds = resolveVerificationScenarioIds(options.scenarioIds);
-  mkdirSync(options.outputDir, { recursive: true });
+  mkdirSync(options.outputDir, { recursive: true, mode: 0o700 });
   const health = await inspectMacHealth(exec);
   const filter = new Set(selectedIds);
   const results: ScenarioResult[] = [];
@@ -74,7 +109,7 @@ export async function runMacVerificationSuite(
     try {
       const cap = await captureScreenshot(exec, false);
       const pngPath = join(options.outputDir, "01-baseline-rfb.png");
-      writeFileSync(pngPath, Buffer.from(cap.pngBase64, "base64"));
+      writeArtifact(pngPath, Buffer.from(cap.pngBase64, "base64"));
       results.push({
         id: "rfb-capture-and-baseline-ui",
         title: "Baseline RFB capture & standard app click",
@@ -208,17 +243,13 @@ export async function runMacVerificationSuite(
       }
 
       try {
-        // Spawn a benign SecurityAgent dialog in background (`osascript` admin prompt)
-        await exec.execShell(
-          `nohup osascript -e 'do shell script "echo t3nokvm-probe" with administrator privileges' >/tmp/t3nokvm-sa-probe.log 2>&1 & sleep 1.5`,
-          { timeoutMs: 8000 },
-        );
-        const inspected = await inspectActivePrompts(exec);
+        await showProbePrompt(exec);
+        const inspected = await inspectPromptPositions(exec);
         const saPrompt = inspected.prompts.find((p) => p.kind === "security-agent");
         const beforeCap = await captureScreenshot(exec, false);
         const beforePng = Buffer.from(beforeCap.pngBase64, "base64");
         const pngFile = join(options.outputDir, `04-security-agent-${backend}-before.png`);
-        writeFileSync(pngFile, beforePng);
+        writeArtifact(pngFile, beforePng);
         artifacts.push(pngFile);
 
         if (!saPrompt) {
@@ -248,13 +279,10 @@ export async function runMacVerificationSuite(
         }
         await new Promise((r) => setTimeout(r, 900));
 
-        const afterInspected = await inspectActivePrompts(exec, { includeButtons: false });
+        const afterInspected = await inspectPromptPositions(exec);
         const stillOpen = afterInspected.prompts.some((p) => p.kind === "security-agent");
         const afterCap = await captureScreenshot(exec, false);
         const diff = pngByteDiffRatio(beforePng, Buffer.from(afterCap.pngBase64, "base64"));
-
-        // Clean up any leftover probe process
-        await exec.execShell("pkill -f 't3nokvm-probe' 2>/dev/null || true", { timeoutMs: 4000 });
 
         trials.push({
           backend,
@@ -262,8 +290,9 @@ export async function runMacVerificationSuite(
           evidence: `SecurityAgent visible in RFB (${beforeCap.width}x${beforeCap.height}); method=${cancelBtn ? "click-cancel" : "escape"}; dismissed=${!stillOpen}; pngByteDiffRatio=${diff.toFixed(4)}`,
         });
       } catch (err) {
-        await exec.execShell("pkill -f 't3nokvm-probe' 2>/dev/null || true", { timeoutMs: 4000 });
         trials.push({ backend, status: "fail", evidence: String(err) });
+      } finally {
+        await dismissProbePrompt(exec).catch(() => undefined);
       }
     }
 
@@ -329,7 +358,7 @@ export async function runMacVerificationSuite(
         const lockedHealth = await inspectMacHealth(exec);
         const lockCap = await captureScreenshot(exec, false);
         const lockPng = join(options.outputDir, "06-lock-screen.png");
-        writeFileSync(lockPng, Buffer.from(lockCap.pngBase64, "base64"));
+        writeArtifact(lockPng, Buffer.from(lockCap.pngBase64, "base64"));
 
         const unlockAction = await performBrokeredUnlock(exec, { wakeDisplay: true });
         await new Promise((r) => setTimeout(r, 2500));
@@ -441,10 +470,14 @@ export async function runMacVerificationSuite(
 
   const jsonPath = join(options.outputDir, "report.json");
   const markdownPath = join(options.outputDir, "report.md");
-  writeFileSync(jsonPath, JSON.stringify(report, null, 2) + "\n");
-  writeFileSync(markdownPath, formatReportMarkdown(report));
+  writeArtifact(jsonPath, JSON.stringify(report, null, 2) + "\n");
+  writeArtifact(markdownPath, formatReportMarkdown(report));
 
   return { report, jsonPath, markdownPath };
+}
+
+export function escapeCell(text: string): string {
+  return text.replace(/\\/g, "\\\\").replace(/\|/g, "\\|").replace(/\r\n|\r|\n/g, "<br>");
 }
 
 export function formatReportMarkdown(report: VerificationReport): string {
@@ -461,7 +494,7 @@ export function formatReportMarkdown(report: VerificationReport): string {
 
   for (const r of report.results) {
     lines.push(
-      `| ${r.title} (\`${r.id}\`) | **${r.status.toUpperCase()}** | ${r.durationMs}ms | ${r.evidence.replace(/\|/g, "\\|")} |`,
+      `| ${r.title} (\`${r.id}\`) | **${r.status.toUpperCase()}** | ${r.durationMs}ms | ${escapeCell(r.evidence)} |`,
     );
   }
 
@@ -472,7 +505,7 @@ export function formatReportMarkdown(report: VerificationReport): string {
       lines.push("", `### ${r.title}`);
       lines.push("| Backend | Status | Evidence |", "| --- | --- | --- |");
       for (const t of r.backendTrials!) {
-        lines.push(`| \`${t.backend}\` | **${t.status.toUpperCase()}** | ${t.evidence.replace(/\|/g, "\\|")} |`);
+        lines.push(`| \`${t.backend}\` | **${t.status.toUpperCase()}** | ${escapeCell(t.evidence)} |`);
       }
     }
   }

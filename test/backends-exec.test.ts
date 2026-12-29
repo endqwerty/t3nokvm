@@ -54,6 +54,7 @@ describe("resolveEffectiveBackend and execDriverKit cache invalidation", () => {
       exitCode: 0,
     });
 
+    vi.spyOn(await import("../src/macos/desktop.js"), "getDesktopOrigin").mockResolvedValue({ x: 0, y: 0 });
     const cases: Array<{ name: string; run: () => Promise<unknown> }> = [
       {
         name: "click",
@@ -78,7 +79,7 @@ describe("resolveEffectiveBackend and execDriverKit cache invalidation", () => {
             wakeDisplay: false,
             backend: "driverkit",
             requireProtectedTarget: false,
-            inspectHealthFn: async () => ({ screenLocked: true }),
+            inspectHealthFn: async () => ({ screenLocked: true, restoreMachineState: "0" }),
           }),
       },
     ];

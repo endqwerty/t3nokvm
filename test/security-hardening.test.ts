@@ -88,6 +88,7 @@ describe("Security Hardening Audit Regressions", () => {
       { name: "mac_click", arguments: { target: "mac", x: 100, y: 100 } },
       { name: "mac_move", arguments: { target: "mac", x: 100, y: 100 } },
       { name: "mac_scroll", arguments: { target: "mac", x: 100, y: 100, deltaY: -3 } },
+      { name: "mac_drag", arguments: { target: "mac", fromX: 1, fromY: 1, toX: 100, toY: 100 } },
       { name: "mac_type", arguments: { target: "mac", text: "hello" } },
       { name: "mac_key", arguments: { target: "mac", shortcut: "return" } },
     ];
@@ -251,7 +252,7 @@ describe("Security Hardening Audit Regressions", () => {
     // 1. Unlocked + focus inspection unavailable -> BLOCKED (fail closed)
     await expect(
       performBrokeredUnlock(exec, {
-        inspectHealthFn: async () => ({ screenLocked: false }),
+        inspectHealthFn: async () => ({ screenLocked: false, restoreMachineState: "0" }),
         inspectFocusFn: async () => ({
           available: false,
           frontmostApp: "",
@@ -267,7 +268,7 @@ describe("Security Hardening Audit Regressions", () => {
     // 2. Unlocked + focused secure field in Chrome (not protected auth process) -> BLOCKED
     await expect(
       performBrokeredUnlock(exec, {
-        inspectHealthFn: async () => ({ screenLocked: false }),
+        inspectHealthFn: async () => ({ screenLocked: false, restoreMachineState: "0" }),
         inspectFocusFn: async () => ({
           available: true,
           frontmostApp: "Google Chrome",
@@ -282,7 +283,7 @@ describe("Security Hardening Audit Regressions", () => {
     // 3. Unlocked + SecurityAgent owned, but focus is NOT on a secure text field -> BLOCKED
     await expect(
       performBrokeredUnlock(exec, {
-        inspectHealthFn: async () => ({ screenLocked: false }),
+        inspectHealthFn: async () => ({ screenLocked: false, restoreMachineState: "0" }),
         inspectFocusFn: async () => ({
           available: true,
           frontmostApp: "SecurityAgent",
@@ -298,7 +299,7 @@ describe("Security Hardening Audit Regressions", () => {
     // 4. Unlocked + SecurityAgent AND focused secure text field -> ALLOWED
     const resFocused = await performBrokeredUnlock(exec, {
       wakeDisplay: false,
-      inspectHealthFn: async () => ({ screenLocked: false }),
+      inspectHealthFn: async () => ({ screenLocked: false, restoreMachineState: "0" }),
       inspectFocusFn: async () => ({
         available: true,
         frontmostApp: "SecurityAgent",
@@ -314,7 +315,7 @@ describe("Security Hardening Audit Regressions", () => {
     // 5. Screen locked -> ALLOWED even without AX focus inspection
     const resLocked = await performBrokeredUnlock(exec, {
       wakeDisplay: false,
-      inspectHealthFn: async () => ({ screenLocked: true }),
+      inspectHealthFn: async () => ({ screenLocked: true, restoreMachineState: "0" }),
       inspectFocusFn: async () => {
         throw new Error("Should not be required when screenLocked === true");
       },

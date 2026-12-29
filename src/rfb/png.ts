@@ -1,629 +1,506 @@
-import { promisify } from "node:util";
+import { endianness } from "node:os";
 import * as zlib from "node:zlib";
 
-const deflateAsync = promisify(zlib.deflate);
-const nativeCrc32: ((data: Uint8Array, value?: number) => number) | null =
-  typeof (zlib as { crc32?: unknown }).crc32 === "function"
-    ? (zlib as unknown as { crc32: (data: Uint8Array, value?: number) => number }).crc32
-    : null;
+const { deflate, deflateSync } = zlib;
+const nativeCrc32 = (zlib as { crc32?: (buf: Uint8Array) => number }).crc32;
+
+const IS_LITTLE_ENDIAN = endianness() === "LE";
 
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-const TYPE_IHDR = Buffer.from("IHDR", "ascii");
-const TYPE_IDAT = Buffer.from("IDAT", "ascii");
 const IEND_CHUNK = Buffer.from([
   0x00, 0x00, 0x00, 0x00,
   0x49, 0x45, 0x4e, 0x44,
   0xae, 0x42, 0x60, 0x82,
 ]);
+const IHDR_TAG = Buffer.from("IHDR", "ascii");
+const IDAT_TAG = Buffer.from("IDAT", "ascii");
+
+const HAS_NATIVE_CRC32 = typeof nativeCrc32 === "function";
 
 const CRC_TABLE = new Uint32Array(256);
-for (let n = 0; n < 256; n++) {
-  let c = n;
-  for (let k = 0; k < 8; k++) {
-    c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+if (!HAS_NATIVE_CRC32) {
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    CRC_TABLE[n] = c >>> 0;
   }
-  CRC_TABLE[n] = c >>> 0;
 }
 
-export function crc32Js(buf: Uint8Array, seed = 0): number {
-  let c = (seed ^ 0xffffffff) >>> 0;
+function computeCrc32(buf: Uint8Array): number {
+  if (HAS_NATIVE_CRC32) {
+    return nativeCrc32(buf) >>> 0;
+  }
+  let c = 0xffffffff;
   for (let i = 0; i < buf.length; i++) {
     c = CRC_TABLE[(c ^ buf[i]!) & 0xff]! ^ (c >>> 8);
   }
   return (c ^ 0xffffffff) >>> 0;
 }
 
-export function crc32Update(buf: Uint8Array, seed = 0): number {
-  if (nativeCrc32) {
-    return nativeCrc32(buf, seed) >>> 0;
-  }
-  return crc32Js(buf, seed);
+export interface PngEncodeOptions {
+  /**
+   * When true, strips the alpha byte and encodes as 24-bit RGB (PNG color type 2)
+   * with Up scanline filtering by default (25% smaller raw scanlines and faster/tighter compression
+   * for opaque desktop framebuffers). Defaults to false (32-bit RGBA, color type 6).
+   */
+  opaque?: boolean;
+  /** Scanline filter: "none" (default for RGBA) or "up" (default for opaque RGB). */
+  filter?: "none" | "up";
+  /** Zlib deflate compression level (0-9). Defaults to 3 (or 2 for opaque RGB). */
+  level?: number;
 }
 
-const MAX_PNG_DIM = 0x7fffffff;
-
-function assertValidImageDims(width: number, height: number, label: string): void {
+function validateRectArgs(
+  rgbaLength: number,
+  srcWidth: number,
+  srcHeight: number,
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+): void {
+  if (!Number.isInteger(srcWidth) || !Number.isInteger(srcHeight) || srcWidth < 1 || srcHeight < 1) {
+    throw new Error(`Invalid source dimensions: ${srcWidth}x${srcHeight}`);
+  }
+  if (rgbaLength !== srcWidth * srcHeight * 4) {
+    throw new Error(
+      `RGBA buffer size mismatch: expected ${srcWidth * srcHeight * 4}, got ${rgbaLength}`,
+    );
+  }
   if (
+    !Number.isInteger(x) ||
+    !Number.isInteger(y) ||
     !Number.isInteger(width) ||
     !Number.isInteger(height) ||
-    width <= 0 ||
-    height <= 0 ||
-    width > MAX_PNG_DIM ||
-    height > MAX_PNG_DIM
+    x < 0 ||
+    y < 0 ||
+    width < 1 ||
+    height < 1 ||
+    x + width > srcWidth ||
+    y + height > srcHeight
   ) {
     throw new Error(
-      `Invalid ${label} dimensions: ${width}x${height} (must be positive integers <= ${MAX_PNG_DIM})`,
+      `PNG rect out of bounds: x=${x}, y=${y}, w=${width}, h=${height}, source=${srcWidth}x${srcHeight}`,
     );
   }
 }
 
-function assertValidFilter(filter: string): asserts filter is "none" | "sub" {
-  if (filter !== "none" && filter !== "sub") {
-    throw new Error(`Invalid PNG filter "${filter}": expected "none" or "sub"`);
-  }
-}
-
-export function isOpaqueRgba(rgba: Uint8Array): boolean {
-  for (let i = 3; i < rgba.length; i += 4) {
-    if (rgba[i] !== 255) return false;
-  }
-  return true;
-}
-
-export interface EncodePngOptions {
-  /** Skip alpha scanning and emit RGB24 (colorType 2) when true, or force RGBA (colorType 6) when false. */
-  opaque?: boolean;
-  /** zlib compression level (0-9). Default 2 for fast interactive screenshots. */
-  level?: number;
-  /** PNG scanline filter: 'sub' (default, smaller & faster on UI frames) or 'none'. */
-  filter?: "none" | "sub";
-}
-
-function buildScanlinesFromRgba(
+function buildScanlinesFromRect(
   rgba: Uint8Array,
+  srcWidth: number,
+  x: number,
+  y: number,
   width: number,
   height: number,
   opaque: boolean,
-  filter: "none" | "sub",
+  filter: "none" | "up",
 ): Buffer {
-  const bpp = opaque ? 3 : 4;
-  const stride = width * bpp;
-  const raw = Buffer.allocUnsafe((stride + 1) * height);
-  const srcStride = width * 4;
+  const srcStride = srcWidth * 4;
+  const xByteOffset = x * 4;
 
-  if (filter === "none") {
-    for (let y = 0; y < height; y++) {
-      let dst = y * (stride + 1);
-      raw[dst++] = 0;
-      const srcStart = y * srcStride;
-      if (opaque) {
-        let src = srcStart;
-        for (let x = 0; x < width; x++, src += 4) {
-          raw[dst++] = rgba[src]!;
-          raw[dst++] = rgba[src + 1]!;
-          raw[dst++] = rgba[src + 2]!;
+  if (opaque) {
+    const rowBytes = width * 3;
+
+    if (filter === "up") {
+      // Fast 4-pixel unrolled Uint32Array + zero-skip path on aligned little-endian buffers:
+      // zero-init via Buffer.alloc (fast C++ memset) lets identical vertical pixels skip all writes.
+      if (IS_LITTLE_ENDIAN && (rgba.byteOffset & 3) === 0 && (rgba.byteLength & 3) === 0) {
+        const rawScanlines = Buffer.alloc((rowBytes + 1) * height);
+        const out = new Uint8Array(
+          rawScanlines.buffer,
+          rawScanlines.byteOffset,
+          rawScanlines.byteLength,
+        );
+        const u32 = new Uint32Array(rgba.buffer, rgba.byteOffset, rgba.byteLength >>> 2);
+        let dst = 0;
+
+        // Row 0 uses filter 0 (None) since prior row is virtual zeros
+        out[dst++] = 0;
+        let p0 = y * srcWidth + x;
+        const row0End = p0 + width;
+        while (p0 < row0End) {
+          const c = u32[p0++]!;
+          out[dst] = c;
+          out[dst + 1] = c >>> 8;
+          out[dst + 2] = c >>> 16;
+          dst += 3;
         }
-      } else {
-        raw.set(rgba.subarray(srcStart, srcStart + srcStride), dst);
+
+        // Rows 1..height-1 use filter 2 (Up): byte - priorRowByte (mod 256)
+        for (let row = 1; row < height; row++) {
+          out[dst++] = 2;
+          let p = (y + row) * srcWidth + x;
+          let pp = p - srcWidth;
+          const end = p + width;
+          const end4 = end - 3;
+          while (p < end4) {
+            const c0 = u32[p]!;
+            const pr0 = u32[pp]!;
+            const c1 = u32[p + 1]!;
+            const pr1 = u32[pp + 1]!;
+            const c2 = u32[p + 2]!;
+            const pr2 = u32[pp + 2]!;
+            const c3 = u32[p + 3]!;
+            const pr3 = u32[pp + 3]!;
+            if (((c0 ^ pr0) | (c1 ^ pr1) | (c2 ^ pr2) | (c3 ^ pr3)) !== 0) {
+              out[dst] = c0 - pr0;
+              out[dst + 1] = (c0 >>> 8) - (pr0 >>> 8);
+              out[dst + 2] = (c0 >>> 16) - (pr0 >>> 16);
+              out[dst + 3] = c1 - pr1;
+              out[dst + 4] = (c1 >>> 8) - (pr1 >>> 8);
+              out[dst + 5] = (c1 >>> 16) - (pr1 >>> 16);
+              out[dst + 6] = c2 - pr2;
+              out[dst + 7] = (c2 >>> 8) - (pr2 >>> 8);
+              out[dst + 8] = (c2 >>> 16) - (pr2 >>> 16);
+              out[dst + 9] = c3 - pr3;
+              out[dst + 10] = (c3 >>> 8) - (pr3 >>> 8);
+              out[dst + 11] = (c3 >>> 16) - (pr3 >>> 16);
+            }
+            dst += 12;
+            p += 4;
+            pp += 4;
+          }
+          while (p < end) {
+            const c = u32[p++]!;
+            const pr = u32[pp++]!;
+            if (c !== pr) {
+              out[dst] = c - pr;
+              out[dst + 1] = (c >>> 8) - (pr >>> 8);
+              out[dst + 2] = (c >>> 16) - (pr >>> 16);
+            }
+            dst += 3;
+          }
+        }
+        return rawScanlines;
+      }
+
+      // Unaligned / big-endian fallback
+      const rawScanlines = Buffer.allocUnsafe((rowBytes + 1) * height);
+      const out = new Uint8Array(
+        rawScanlines.buffer,
+        rawScanlines.byteOffset,
+        rawScanlines.byteLength,
+      );
+      const srcView = new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength);
+      let dst = 0;
+
+      out[dst++] = 0;
+      let src = y * srcStride + xByteOffset;
+      const row0End = src + width * 4;
+      while (src < row0End) {
+        out[dst] = srcView[src]!;
+        out[dst + 1] = srcView[src + 1]!;
+        out[dst + 2] = srcView[src + 2]!;
+        dst += 3;
+        src += 4;
+      }
+
+      for (let row = 1; row < height; row++) {
+        out[dst++] = 2;
+        let cur = (y + row) * srcStride + xByteOffset;
+        let prev = cur - srcStride;
+        const curEnd = cur + width * 4;
+        while (cur < curEnd) {
+          out[dst] = srcView[cur]! - srcView[prev]!;
+          out[dst + 1] = srcView[cur + 1]! - srcView[prev + 1]!;
+          out[dst + 2] = srcView[cur + 2]! - srcView[prev + 2]!;
+          dst += 3;
+          cur += 4;
+          prev += 4;
+        }
+      }
+      return rawScanlines;
+    }
+
+    // Opaque RGB with filter 0 (None)
+    const rawScanlines = Buffer.allocUnsafe((rowBytes + 1) * height);
+    const out = new Uint8Array(
+      rawScanlines.buffer,
+      rawScanlines.byteOffset,
+      rawScanlines.byteLength,
+    );
+    const srcView = new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength);
+    let dst = 0;
+    for (let row = 0; row < height; row++) {
+      out[dst++] = 0;
+      let src = (y + row) * srcStride + xByteOffset;
+      const srcEnd = src + width * 4;
+      while (src < srcEnd) {
+        out[dst] = srcView[src]!;
+        out[dst + 1] = srcView[src + 1]!;
+        out[dst + 2] = srcView[src + 2]!;
+        dst += 3;
+        src += 4;
       }
     }
-    return raw;
+    return rawScanlines;
   }
 
-  for (let y = 0; y < height; y++) {
-    let dst = y * (stride + 1);
-    raw[dst++] = 1;
-    let src = y * srcStride;
-    if (opaque) {
-      let pr = 0;
-      let pg = 0;
-      let pb = 0;
-      for (let x = 0; x < width; x++, src += 4) {
-        const cr = rgba[src]!;
-        const cg = rgba[src + 1]!;
-        const cb = rgba[src + 2]!;
-        raw[dst++] = (cr - pr) & 0xff;
-        raw[dst++] = (cg - pg) & 0xff;
-        raw[dst++] = (cb - pb) & 0xff;
-        pr = cr;
-        pg = cg;
-        pb = cb;
-      }
+  // 32-bit RGBA (color type 6)
+  const rowBytes = width * 4;
+  const rawScanlines = Buffer.allocUnsafe((rowBytes + 1) * height);
+
+  if (filter === "up") {
+    let dst = 0;
+    rawScanlines[dst++] = 0;
+    const row0Start = y * srcStride + xByteOffset;
+    if (Buffer.isBuffer(rgba)) {
+      rgba.copy(rawScanlines, dst, row0Start, row0Start + rowBytes);
     } else {
-      let pr = 0;
-      let pg = 0;
-      let pb = 0;
-      let pa = 0;
-      for (let x = 0; x < width; x++, src += 4) {
-        const cr = rgba[src]!;
-        const cg = rgba[src + 1]!;
-        const cb = rgba[src + 2]!;
-        const ca = rgba[src + 3]!;
-        raw[dst++] = (cr - pr) & 0xff;
-        raw[dst++] = (cg - pg) & 0xff;
-        raw[dst++] = (cb - pb) & 0xff;
-        raw[dst++] = (ca - pa) & 0xff;
-        pr = cr;
-        pg = cg;
-        pb = cb;
-        pa = ca;
+      rawScanlines.set(rgba.subarray(row0Start, row0Start + rowBytes), dst);
+    }
+    dst += rowBytes;
+
+    for (let row = 1; row < height; row++) {
+      rawScanlines[dst++] = 2;
+      let cur = (y + row) * srcStride + xByteOffset;
+      let prev = cur - srcStride;
+      const curEnd = cur + rowBytes;
+      while (cur < curEnd) {
+        rawScanlines[dst++] = (rgba[cur++]! - rgba[prev++]!) & 0xff;
       }
     }
-  }
-  return raw;
-}
-
-function buildScanlinesFromRgb24(
-  rgb: Uint8Array,
-  width: number,
-  height: number,
-  filter: "none" | "sub",
-): Buffer {
-  const stride = width * 3;
-  const raw = Buffer.allocUnsafe((stride + 1) * height);
-
-  if (filter === "none") {
-    for (let y = 0; y < height; y++) {
-      const dst = y * (stride + 1);
-      raw[dst] = 0;
-      const srcStart = y * stride;
-      raw.set(rgb.subarray(srcStart, srcStart + stride), dst + 1);
-    }
-    return raw;
+    return rawScanlines;
   }
 
-  for (let y = 0; y < height; y++) {
-    let dst = y * (stride + 1);
-    raw[dst++] = 1;
-    let src = y * stride;
-    let pr = 0;
-    let pg = 0;
-    let pb = 0;
-    for (let x = 0; x < width; x++, src += 3) {
-      const cr = rgb[src]!;
-      const cg = rgb[src + 1]!;
-      const cb = rgb[src + 2]!;
-      raw[dst++] = (cr - pr) & 0xff;
-      raw[dst++] = (cg - pg) & 0xff;
-      raw[dst++] = (cb - pb) & 0xff;
-      pr = cr;
-      pg = cg;
-      pb = cb;
+  // RGBA with filter 0 (None)
+  const isBuf = Buffer.isBuffer(rgba);
+  for (let row = 0; row < height; row++) {
+    const destRow = row * (rowBytes + 1);
+    rawScanlines[destRow] = 0;
+    const srcStart = (y + row) * srcStride + xByteOffset;
+    if (isBuf) {
+      rgba.copy(rawScanlines, destRow + 1, srcStart, srcStart + rowBytes);
+    } else {
+      rawScanlines.set(rgba.subarray(srcStart, srcStart + rowBytes), destRow + 1);
     }
   }
-  return raw;
+  return rawScanlines;
 }
 
-function assemblePng(
-  width: number,
-  height: number,
-  colorType: 2 | 6,
-  compressed: Buffer,
-): Buffer {
-  const totalLen = 8 + 25 + 12 + compressed.length + 12;
+function assemblePng(width: number, height: number, colorType: number, compressed: Buffer): Buffer {
+  const idatLen = compressed.length;
+  // 8 (sig) + 25 (IHDR: 4 len + 4 type + 13 data + 4 crc) + (12 + idatLen) (IDAT) + 12 (IEND)
+  const totalLen = 8 + 25 + 12 + idatLen + 12;
   const out = Buffer.allocUnsafe(totalLen);
-  let off = 0;
 
-  PNG_SIGNATURE.copy(out, off);
-  off += 8;
+  // PNG signature (bytes 0..7)
+  PNG_SIGNATURE.copy(out, 0);
 
-  // IHDR chunk (length 13)
-  out.writeUInt32BE(13, off);
-  off += 4;
-  TYPE_IHDR.copy(out, off);
-  const ihdrStart = off;
-  off += 4;
-  out.writeUInt32BE(width, off);
-  out.writeUInt32BE(height, off + 4);
-  out[off + 8] = 8; // bit depth
-  out[off + 9] = colorType;
-  out[off + 10] = 0; // compression
-  out[off + 11] = 0; // filter
-  out[off + 12] = 0; // interlace
-  off += 13;
-  out.writeUInt32BE(crc32Update(out.subarray(ihdrStart, off)), off);
-  off += 4;
+  // IHDR chunk (bytes 8..32)
+  out.writeUInt32BE(13, 8);
+  IHDR_TAG.copy(out, 12);
+  out.writeUInt32BE(width, 16);
+  out.writeUInt32BE(height, 20);
+  out[24] = 8; // bit depth
+  out[25] = colorType; // 6 = RGBA, 2 = RGB
+  out[26] = 0; // compression
+  out[27] = 0; // filter
+  out[28] = 0; // interlace
+  out.writeUInt32BE(computeCrc32(out.subarray(12, 29)), 29);
 
-  // IDAT chunk
-  out.writeUInt32BE(compressed.length, off);
-  off += 4;
-  TYPE_IDAT.copy(out, off);
-  off += 4;
-  compressed.copy(out, off);
-  off += compressed.length;
-  const idatCrc = crc32Update(compressed, crc32Update(TYPE_IDAT));
-  out.writeUInt32BE(idatCrc, off);
-  off += 4;
+  // IDAT chunk (bytes 33..45+idatLen)
+  out.writeUInt32BE(idatLen, 33);
+  IDAT_TAG.copy(out, 37);
+  compressed.copy(out, 41);
+  const idatEnd = 41 + idatLen;
+  out.writeUInt32BE(computeCrc32(out.subarray(37, idatEnd)), idatEnd);
 
-  // IEND chunk
-  IEND_CHUNK.copy(out, off);
+  // IEND chunk (last 12 bytes)
+  IEND_CHUNK.copy(out, idatEnd + 4);
   return out;
+}
+
+function resolveOptions(options?: PngEncodeOptions): {
+  opaque: boolean;
+  filter: "none" | "up";
+  level: number;
+  colorType: number;
+} {
+  const opaque = options?.opaque ?? false;
+  const filter = options?.filter ?? (opaque ? "up" : "none");
+  const level = options?.level ?? (opaque ? 2 : 3);
+  const colorType = opaque ? 2 : 6;
+  return { opaque, filter, level, colorType };
 }
 
 export function encodeRgbaToPng(
   rgba: Uint8Array,
   width: number,
   height: number,
-  opts: EncodePngOptions = {},
+  options?: PngEncodeOptions,
 ): Buffer {
-  assertValidImageDims(width, height, "PNG");
-  if (rgba.length !== width * height * 4) {
-    throw new Error(
-      `RGBA buffer size mismatch: expected ${width * height * 4}, got ${rgba.length}`,
-    );
-  }
-  const opaque = opts.opaque ?? isOpaqueRgba(rgba);
-  const level = opts.level ?? 2;
-  const filter = opts.filter ?? "sub";
-  assertValidFilter(filter);
-  const rawScanlines = buildScanlinesFromRgba(rgba, width, height, opaque, filter);
-  const compressed = zlib.deflateSync(rawScanlines, { level });
-  return assemblePng(width, height, opaque ? 2 : 6, compressed);
+  validateRectArgs(rgba.length, width, height, 0, 0, width, height);
+  const { opaque, filter, level, colorType } = resolveOptions(options);
+  const rawScanlines = buildScanlinesFromRect(rgba, width, 0, 0, width, height, opaque, filter);
+  const compressed = deflateSync(rawScanlines, { level });
+  return assemblePng(width, height, colorType, compressed);
 }
 
-export async function encodeRgbaToPngAsync(
+/**
+ * Encodes an RGBA buffer to PNG without blocking the Node.js event loop:
+ * scanline packing runs synchronously (snapshotting pixels immediately so callers may safely
+ * mutate the source buffer afterwards), while zlib deflate executes on the libuv worker thread.
+ */
+export function encodeRgbaToPngAsync(
   rgba: Uint8Array,
   width: number,
   height: number,
-  opts: EncodePngOptions = {},
+  options?: PngEncodeOptions,
 ): Promise<Buffer> {
-  assertValidImageDims(width, height, "PNG");
-  if (rgba.length !== width * height * 4) {
-    throw new Error(
-      `RGBA buffer size mismatch: expected ${width * height * 4}, got ${rgba.length}`,
-    );
-  }
-  const opaque = opts.opaque ?? isOpaqueRgba(rgba);
-  const level = opts.level ?? 2;
-  const filter = opts.filter ?? "sub";
-  assertValidFilter(filter);
-  // Populate scanlines synchronously so borrowed framebuffer views are safe across await.
-  const rawScanlines = buildScanlinesFromRgba(rgba, width, height, opaque, filter);
-  const compressed = (await deflateAsync(rawScanlines, { level })) as Buffer;
-  return assemblePng(width, height, opaque ? 2 : 6, compressed);
+  return encodeRgbaRectToPngAsync(rgba, width, height, 0, 0, width, height, options);
 }
 
-export function encodeRgb24ToPng(
-  rgb: Uint8Array,
-  width: number,
-  height: number,
-  opts: Pick<EncodePngOptions, "level" | "filter"> = {},
-): Buffer {
-  assertValidImageDims(width, height, "PNG");
-  if (rgb.length !== width * height * 3) {
-    throw new Error(
-      `RGB24 buffer size mismatch: expected ${width * height * 3}, got ${rgb.length}`,
-    );
-  }
-  const filter = opts.filter ?? "sub";
-  assertValidFilter(filter);
-  const rawScanlines = buildScanlinesFromRgb24(rgb, width, height, filter);
-  const compressed = zlib.deflateSync(rawScanlines, { level: opts.level ?? 2 });
-  return assemblePng(width, height, 2, compressed);
-}
-
-export async function encodeRgb24ToPngAsync(
-  rgb: Uint8Array,
-  width: number,
-  height: number,
-  opts: Pick<EncodePngOptions, "level" | "filter"> = {},
-): Promise<Buffer> {
-  assertValidImageDims(width, height, "PNG");
-  if (rgb.length !== width * height * 3) {
-    throw new Error(
-      `RGB24 buffer size mismatch: expected ${width * height * 3}, got ${rgb.length}`,
-    );
-  }
-  const filter = opts.filter ?? "sub";
-  assertValidFilter(filter);
-  const rawScanlines = buildScanlinesFromRgb24(rgb, width, height, filter);
-  const compressed = (await deflateAsync(rawScanlines, { level: opts.level ?? 2 })) as Buffer;
-  return assemblePng(width, height, 2, compressed);
-}
-
-interface HorizontalKernel {
-  starts: Int32Array;
-  ends: Int32Array;
-  weights: Float32Array[];
-}
-
-function buildHorizontalKernel(srcWidth: number, dstWidth: number): HorizontalKernel {
-  const scaleX = srcWidth / dstWidth;
-  const starts = new Int32Array(dstWidth);
-  const ends = new Int32Array(dstWidth);
-  const weights = new Array<Float32Array>(dstWidth);
-  for (let dx = 0; dx < dstWidth; dx++) {
-    const sx0 = dx * scaleX;
-    const sx1 = (dx + 1) * scaleX;
-    const start = Math.floor(sx0);
-    const end = Math.min(srcWidth, Math.ceil(sx1));
-    starts[dx] = start;
-    ends[dx] = end;
-    const w = new Float32Array(end - start);
-    let sum = 0;
-    for (let sx = start; sx < end; sx++) {
-      const ov = Math.max(0, Math.min(sx + 1, sx1) - Math.max(sx, sx0));
-      w[sx - start] = ov;
-      sum += ov;
-    }
-    if (sum > 0) {
-      for (let i = 0; i < w.length; i++) w[i] = w[i]! / sum;
-    }
-    weights[dx] = w;
-  }
-  return { starts, ends, weights };
-}
-
-function downscaleOpaqueSeparable(
+/**
+ * Encodes a sub-rectangle directly out of an RGBA framebuffer without copying the full framebuffer.
+ * Scanlines are extracted synchronously before offloading deflate to the libuv worker thread.
+ */
+export function encodeRgbaRectToPngAsync(
   rgba: Uint8Array,
   srcWidth: number,
   srcHeight: number,
-  dstWidth: number,
-  dstHeight: number,
-  outChannels: 3 | 4,
-): Buffer {
-  const out = Buffer.allocUnsafe(dstWidth * dstHeight * outChannels);
-  const kernel = buildHorizontalKernel(srcWidth, dstWidth);
-  const scaleY = srcHeight / dstHeight;
-  const rowLen = dstWidth * 3;
-  const hScratch = new Float32Array(rowLen);
-  const vAcc = new Float32Array(rowLen);
-  // Reuse the last horizontal row across adjacent output rows sharing a boundary source row.
-  let cachedSy = -1;
-  const cachedRow = new Float32Array(rowLen);
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  options?: PngEncodeOptions,
+): Promise<Buffer> {
+  validateRectArgs(rgba.length, srcWidth, srcHeight, x, y, width, height);
+  const { opaque, filter, level, colorType } = resolveOptions(options);
+  const rawScanlines = buildScanlinesFromRect(rgba, srcWidth, x, y, width, height, opaque, filter);
 
-  const resampleRow = (sy: number, target: Float32Array): void => {
-    const rowOff = sy * srcWidth * 4;
-    for (let dx = 0; dx < dstWidth; dx++) {
-      const s = kernel.starts[dx]!;
-      const e = kernel.ends[dx]!;
-      const w = kernel.weights[dx]!;
+  return new Promise<Buffer>((resolve, reject) => {
+    deflate(rawScanlines, { level }, (err, compressed) => {
+      if (err) {
+        reject(err);
+        return;
+      }
+      resolve(assemblePng(width, height, colorType, compressed));
+    });
+  });
+}
+
+/** Area-average downscale of an RGBA buffer to any smaller size. */
+export function downscaleRgba(
+  rgba: Uint8Array,
+  width: number,
+  height: number,
+  outWidth: number,
+  outHeight: number,
+): Buffer {
+  if (rgba.length !== width * height * 4) {
+    throw new Error(`RGBA buffer size mismatch: expected ${width * height * 4}, got ${rgba.length}`);
+  }
+  if (!Number.isInteger(outWidth) || !Number.isInteger(outHeight) || outWidth < 1 || outHeight < 1) {
+    throw new Error(`Invalid downscale target ${outWidth}x${outHeight}`);
+  }
+  if (outWidth > width || outHeight > height) {
+    throw new Error(`Downscale target ${outWidth}x${outHeight} exceeds source ${width}x${height}`);
+  }
+
+  // Exact integer 2x box filter fast path (Retina 2x -> logical 1x).
+  // (sum + 2) >>> 2 is bit-exact with Math.round(sum / 4) for all sum in [0..1020].
+  if (outWidth * 2 === width && outHeight * 2 === height) {
+    const outBuf = Buffer.allocUnsafe(outWidth * outHeight * 4);
+    if ((rgba.byteOffset & 3) === 0 && (outBuf.byteOffset & 3) === 0) {
+      // SWAR 32-bit 2x2 average: processes two channels in parallel per lane with zero overflow
+      // (max lane sum = 4 * 255 + 2 = 1022 < 65536).
+      const s32 = new Uint32Array(rgba.buffer, rgba.byteOffset, width * height);
+      const out32 = new Uint32Array(outBuf.buffer, outBuf.byteOffset, outWidth * outHeight);
+      let o = 0;
+      for (let oy = 0; oy < outHeight; oy++) {
+        let r0 = oy * 2 * width;
+        let r1 = r0 + width;
+        for (let ox = 0; ox < outWidth; ox++) {
+          const a = s32[r0]!;
+          const b = s32[r0 + 1]!;
+          const c = s32[r1]!;
+          const d = s32[r1 + 1]!;
+          const rb =
+            (((a & 0x00ff00ff) +
+              (b & 0x00ff00ff) +
+              (c & 0x00ff00ff) +
+              (d & 0x00ff00ff) +
+              0x00020002) >>>
+              2) &
+            0x00ff00ff;
+          const ga =
+            ((((a >>> 8) & 0x00ff00ff) +
+              ((b >>> 8) & 0x00ff00ff) +
+              ((c >>> 8) & 0x00ff00ff) +
+              ((d >>> 8) & 0x00ff00ff) +
+              0x00020002) >>>
+              2) &
+            0x00ff00ff;
+          out32[o++] = rb | (ga << 8);
+          r0 += 2;
+          r1 += 2;
+        }
+      }
+      return outBuf;
+    }
+
+    const out = new Uint8Array(outBuf.buffer, outBuf.byteOffset, outBuf.byteLength);
+    const src = new Uint8Array(rgba.buffer, rgba.byteOffset, rgba.byteLength);
+    const srcRowStride = width * 4;
+    const srcPairStride = srcRowStride * 2;
+    let o = 0;
+    for (let oy = 0; oy < outHeight; oy++) {
+      let r0 = oy * srcPairStride;
+      let r1 = r0 + srcRowStride;
+      for (let ox = 0; ox < outWidth; ox++) {
+        out[o] = (src[r0]! + src[r0 + 4]! + src[r1]! + src[r1 + 4]! + 2) >>> 2;
+        out[o + 1] = (src[r0 + 1]! + src[r0 + 5]! + src[r1 + 1]! + src[r1 + 5]! + 2) >>> 2;
+        out[o + 2] = (src[r0 + 2]! + src[r0 + 6]! + src[r1 + 2]! + src[r1 + 6]! + 2) >>> 2;
+        out[o + 3] = (src[r0 + 3]! + src[r0 + 7]! + src[r1 + 3]! + src[r1 + 7]! + 2) >>> 2;
+        o += 4;
+        r0 += 8;
+        r1 += 8;
+      }
+    }
+    return outBuf;
+  }
+
+  const out = Buffer.allocUnsafe(outWidth * outHeight * 4);
+  const scaleX = width / outWidth;
+  const scaleY = height / outHeight;
+  const x0Table = new Int32Array(outWidth);
+  const x1Table = new Int32Array(outWidth);
+  for (let ox = 0; ox < outWidth; ox++) {
+    const x0 = Math.floor(ox * scaleX);
+    x0Table[ox] = x0;
+    x1Table[ox] = Math.max(x0 + 1, Math.floor((ox + 1) * scaleX));
+  }
+
+  let o = 0;
+  for (let oy = 0; oy < outHeight; oy++) {
+    const y0 = Math.floor(oy * scaleY);
+    const y1 = Math.max(y0 + 1, Math.floor((oy + 1) * scaleY));
+    const ySpan = y1 - y0;
+    for (let ox = 0; ox < outWidth; ox++) {
+      const x0 = x0Table[ox]!;
+      const x1 = x1Table[ox]!;
       let r = 0;
       let g = 0;
       let b = 0;
-      for (let sx = s, wi = 0; sx < e; sx++, wi++) {
-        const wt = w[wi]!;
-        const idx = rowOff + (sx << 2);
-        r += rgba[idx]! * wt;
-        g += rgba[idx + 1]! * wt;
-        b += rgba[idx + 2]! * wt;
-      }
-      const td = dx * 3;
-      target[td] = r;
-      target[td + 1] = g;
-      target[td + 2] = b;
-    }
-  };
-
-  for (let dy = 0; dy < dstHeight; dy++) {
-    const sy0 = dy * scaleY;
-    const sy1 = (dy + 1) * scaleY;
-    const yStart = Math.floor(sy0);
-    const yEnd = Math.min(srcHeight, Math.ceil(sy1));
-    vAcc.fill(0);
-
-    let wySum = 0;
-    for (let sy = yStart; sy < yEnd; sy++) {
-      const wy = Math.max(0, Math.min(sy + 1, sy1) - Math.max(sy, sy0));
-      wySum += wy;
-      let hRow: Float32Array;
-      if (sy === cachedSy) {
-        hRow = cachedRow;
-      } else {
-        const dest = sy === yEnd - 1 ? cachedRow : hScratch;
-        resampleRow(sy, dest);
-        if (dest === cachedRow) cachedSy = sy;
-        hRow = dest;
-      }
-      for (let i = 0; i < rowLen; i++) {
-        vAcc[i] = vAcc[i]! + hRow[i]! * wy;
-      }
-    }
-
-    const invWy = wySum > 0 ? 1 / wySum : 0;
-    const dstRow = dy * dstWidth * outChannels;
-    if (outChannels === 3) {
-      for (let dx = 0; dx < dstWidth; dx++) {
-        const s = dx * 3;
-        const d = dstRow + s;
-        out[d] = Math.round(vAcc[s]! * invWy);
-        out[d + 1] = Math.round(vAcc[s + 1]! * invWy);
-        out[d + 2] = Math.round(vAcc[s + 2]! * invWy);
-      }
-    } else {
-      for (let dx = 0; dx < dstWidth; dx++) {
-        const s = dx * 3;
-        const d = dstRow + (dx << 2);
-        out[d] = Math.round(vAcc[s]! * invWy);
-        out[d + 1] = Math.round(vAcc[s + 1]! * invWy);
-        out[d + 2] = Math.round(vAcc[s + 2]! * invWy);
-        out[d + 3] = 255;
-      }
-    }
-  }
-  return out;
-}
-
-/**
- * Downscales an opaque RGBA buffer directly into packed RGB24 bytes using a row-streaming
- * separable area filter (minimal intermediate memory even at 5K/6K resolutions).
- */
-export function downscaleRgbaToRgb24(
-  rgba: Uint8Array,
-  srcWidth: number,
-  srcHeight: number,
-  dstWidth: number,
-  dstHeight: number,
-): Buffer {
-  assertValidImageDims(srcWidth, srcHeight, "source");
-  assertValidImageDims(dstWidth, dstHeight, "destination");
-  if (rgba.length !== srcWidth * srcHeight * 4) {
-    throw new Error(
-      `RGBA buffer size mismatch: expected ${srcWidth * srcHeight * 4}, got ${rgba.length}`,
-    );
-  }
-  if (dstWidth === srcWidth && dstHeight === srcHeight) {
-    const out = Buffer.allocUnsafe(srcWidth * srcHeight * 3);
-    for (let s = 0, d = 0; s < rgba.length; s += 4, d += 3) {
-      out[d] = rgba[s]!;
-      out[d + 1] = rgba[s + 1]!;
-      out[d + 2] = rgba[s + 2]!;
-    }
-    return out;
-  }
-  if (dstWidth <= srcWidth && dstHeight <= srcHeight) {
-    return downscaleOpaqueSeparable(rgba, srcWidth, srcHeight, dstWidth, dstHeight, 3);
-  }
-  const rgbaScaled = downscaleRgba(rgba, srcWidth, srcHeight, dstWidth, dstHeight, { opaque: true });
-  const out = Buffer.allocUnsafe(dstWidth * dstHeight * 3);
-  for (let s = 0, d = 0; s < rgbaScaled.length; s += 4, d += 3) {
-    out[d] = rgbaScaled[s]!;
-    out[d + 1] = rgbaScaled[s + 1]!;
-    out[d + 2] = rgbaScaled[s + 2]!;
-  }
-  return out;
-}
-
-/**
- * Resizes an RGBA buffer to (dstWidth, dstHeight).
- * Uses area averaging when downscaling to preserve text legibility at >2x Retina ratios,
- * and bilinear sampling when upscaling. Preserves the alpha channel using premultiplied RGB,
- * unless `opts.opaque` is `true`, which skips alpha scanning and emits alpha `255` on the
- * fast separable downscale path.
- */
-export function downscaleRgba(
-  rgba: Uint8Array,
-  srcWidth: number,
-  srcHeight: number,
-  dstWidth: number,
-  dstHeight: number,
-  opts: { opaque?: boolean } = {},
-): Buffer {
-  assertValidImageDims(srcWidth, srcHeight, "source");
-  assertValidImageDims(dstWidth, dstHeight, "destination");
-  if (rgba.length !== srcWidth * srcHeight * 4) {
-    throw new Error(
-      `RGBA buffer size mismatch: expected ${srcWidth * srcHeight * 4}, got ${rgba.length}`,
-    );
-  }
-  if (dstWidth === srcWidth && dstHeight === srcHeight) {
-    return Buffer.from(rgba);
-  }
-
-  const scaleX = srcWidth / dstWidth;
-  const scaleY = srcHeight / dstHeight;
-
-  if (dstWidth <= srcWidth && dstHeight <= srcHeight) {
-    const opaque = opts.opaque ?? isOpaqueRgba(rgba);
-    if (opaque) {
-      return downscaleOpaqueSeparable(rgba, srcWidth, srcHeight, dstWidth, dstHeight, 4);
-    }
-
-    const out = Buffer.alloc(dstWidth * dstHeight * 4);
-    const xRanges = new Array<{ start: number; end: number; weights: number[] }>(dstWidth);
-    for (let dx = 0; dx < dstWidth; dx++) {
-      const sx0 = dx * scaleX;
-      const sx1 = (dx + 1) * scaleX;
-      const start = Math.floor(sx0);
-      const end = Math.min(srcWidth, Math.ceil(sx1));
-      const weights: number[] = [];
-      for (let sx = start; sx < end; sx++) {
-        weights.push(Math.max(0, Math.min(sx + 1, sx1) - Math.max(sx, sx0)));
-      }
-      xRanges[dx] = { start, end, weights };
-    }
-
-    for (let dy = 0; dy < dstHeight; dy++) {
-      const sy0 = dy * scaleY;
-      const sy1 = (dy + 1) * scaleY;
-      const yStart = Math.floor(sy0);
-      const yEnd = Math.min(srcHeight, Math.ceil(sy1));
-      const yWeights = new Float32Array(yEnd - yStart);
-      for (let sy = yStart; sy < yEnd; sy++) {
-        yWeights[sy - yStart] = Math.max(0, Math.min(sy + 1, sy1) - Math.max(sy, sy0));
-      }
-      const dstRow = dy * dstWidth * 4;
-
-      for (let dx = 0; dx < dstWidth; dx++) {
-        const xr = xRanges[dx]!;
-        let rSum = 0;
-        let gSum = 0;
-        let bSum = 0;
-        let aSum = 0;
-        let wSum = 0;
-
-        for (let sy = yStart, yi = 0; sy < yEnd; sy++, yi++) {
-          const wy = yWeights[yi]!;
-          const rowOff = sy * srcWidth * 4;
-          for (let sx = xr.start, wi = 0; sx < xr.end; sx++, wi++) {
-            const w = wy * xr.weights[wi]!;
-            const idx = rowOff + sx * 4;
-            const a = rgba[idx + 3]!;
-            const aw = w * (a / 255);
-            rSum += rgba[idx]! * aw;
-            gSum += rgba[idx + 1]! * aw;
-            bSum += rgba[idx + 2]! * aw;
-            aSum += a * w;
-            wSum += w;
-          }
+      let a = 0;
+      for (let y = y0; y < y1; y++) {
+        let i = (y * width + x0) * 4;
+        for (let x = x0; x < x1; x++, i += 4) {
+          r += rgba[i]!;
+          g += rgba[i + 1]!;
+          b += rgba[i + 2]!;
+          a += rgba[i + 3]!;
         }
-
-        const d = dstRow + dx * 4;
-        const outA = wSum > 0 ? aSum / wSum : 0;
-        const outAlphaWeight = wSum > 0 ? outA / 255 : 0;
-        if (outAlphaWeight > 0) {
-          out[d] = Math.round(rSum / (wSum * outAlphaWeight));
-          out[d + 1] = Math.round(gSum / (wSum * outAlphaWeight));
-          out[d + 2] = Math.round(bSum / (wSum * outAlphaWeight));
-        }
-        out[d + 3] = Math.round(outA);
       }
-    }
-    return out;
-  }
-
-  const out = Buffer.alloc(dstWidth * dstHeight * 4);
-  for (let y = 0; y < dstHeight; y++) {
-    const sy = (y + 0.5) * scaleY - 0.5;
-    const y0 = Math.max(0, Math.min(srcHeight - 1, Math.floor(sy)));
-    const y1 = Math.min(srcHeight - 1, y0 + 1);
-    const fy = Math.max(0, Math.min(1, sy - y0));
-    const row0 = y0 * srcWidth * 4;
-    const row1 = y1 * srcWidth * 4;
-    const dstRow = y * dstWidth * 4;
-
-    for (let x = 0; x < dstWidth; x++) {
-      const sx = (x + 0.5) * scaleX - 0.5;
-      const x0 = Math.max(0, Math.min(srcWidth - 1, Math.floor(sx)));
-      const x1 = Math.min(srcWidth - 1, x0 + 1);
-      const fx = Math.max(0, Math.min(1, sx - x0));
-
-      const i00 = row0 + x0 * 4;
-      const i10 = row0 + x1 * 4;
-      const i01 = row1 + x0 * 4;
-      const i11 = row1 + x1 * 4;
-
-      const w00 = (1 - fx) * (1 - fy);
-      const w10 = fx * (1 - fy);
-      const w01 = (1 - fx) * fy;
-      const w11 = fx * fy;
-
-      const a =
-        rgba[i00 + 3]! * w00 +
-        rgba[i10 + 3]! * w10 +
-        rgba[i01 + 3]! * w01 +
-        rgba[i11 + 3]! * w11;
-      const d = dstRow + x * 4;
-      if (a > 0) {
-        const p00 = w00 * rgba[i00 + 3]!;
-        const p10 = w10 * rgba[i10 + 3]!;
-        const p01 = w01 * rgba[i01 + 3]!;
-        const p11 = w11 * rgba[i11 + 3]!;
-        out[d] = Math.round((rgba[i00]! * p00 + rgba[i10]! * p10 + rgba[i01]! * p01 + rgba[i11]! * p11) / a);
-        out[d + 1] = Math.round((rgba[i00 + 1]! * p00 + rgba[i10 + 1]! * p10 + rgba[i01 + 1]! * p01 + rgba[i11 + 1]! * p11) / a);
-        out[d + 2] = Math.round((rgba[i00 + 2]! * p00 + rgba[i10 + 2]! * p10 + rgba[i01 + 2]! * p01 + rgba[i11 + 2]! * p11) / a);
-      }
-      out[d + 3] = Math.round(a);
+      const count = ySpan * (x1 - x0);
+      out[o] = Math.round(r / count);
+      out[o + 1] = Math.round(g / count);
+      out[o + 2] = Math.round(b / count);
+      out[o + 3] = Math.round(a / count);
+      o += 4;
     }
   }
   return out;
